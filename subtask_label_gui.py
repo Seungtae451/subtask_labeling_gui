@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Subtask labeling GUI for local LeRobot datasets (head camera + local Qwen3-VL draft).
+
+Run:   python subtask_label_gui.py --dataset /path/to/lerobot_dataset
+Needs: pyarrow (LeRobot v3 episode table), av (frame sampling). For the AI draft also torch + transformers.
+Fully offline: serves on 127.0.0.1 only, never calls the network, loads the model from a local folder only.
+"""
+import os
+
+# Must be set before transformers / huggingface_hub are imported anywhere.
+for _name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+    os.environ[_name] = "1"
+
+import argparse
+import json
+import math
+import re
+import tempfile
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_MODEL = HERE / "models" / "Qwen3-VL-8B-Instruct"
+HIDDEN_CAMERA = re.compile(r"wrist|hand", re.I)  # only the head/body camera is shown
+LOCK = threading.RLock()
+GPU_LOCK = threading.Lock()
+APP = {"ds": None, "model": None, "port": 0}
+
+
+# ----------------------------------------------------------------------------- labels
+
+def validate_segments(segments, labels, duration):
+    """Return a list of human-readable problems; empty list means the segments are acceptable."""
+    issues = []
+    counts = {}
+    for seg in segments:
+        counts[seg["label"]] = counts.get(seg["label"], 0) + 1
+    issues += [f"Missing label: {name}" for name in labels if name not in counts]
+    issues += [f"Unknown label: {name}" for name in counts if name not in labels]
+    issues += [f"Repeated label: {name}" for name, n in counts.items() if n > 1]
+    if any(not (0 <= s["start"] < s["end"] <= duration + 0.0005) for s in segments):
+        return issues + ["Each segment needs 0 <= start < end <= episode length."]
+    ordered = sorted(segments, key=lambda s: s["start"])
+    if any(a["end"] > b["start"] for a, b in zip(ordered, ordered[1:])):
+        issues.append("Segments overlap.")
+    order = [labels.index(s["label"]) for s in ordered if s["label"] in labels]
+    if any(a > b for a, b in zip(order, order[1:])):
+        issues.append("Labels are out of template order.")
+    return issues
+
+
+def clean_segments(raw):
+    out = []
+    for seg in raw or []:
+        try:
+            start, end = float(seg["start"]), float(seg["end"])
+            label = str(seg["label"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("Malformed segment.")
+        if not (math.isfinite(start) and math.isfinite(end)):
+            raise ValueError("Malformed segment time.")
+        out.append({"label": label, "start": round(start, 3), "end": round(end, 3)})
+    return out
+
+
+def parse_draft(text, labels, duration):
+    """Turn the model's JSON answer into segments. Lenient: skips unusable entries, clamps times."""
+    match = re.search(r"\{.*\}", text or "", re.S)
+    if not match:
+        raise ValueError("The model did not return JSON.")
+    try:
+        items = json.loads(match.group(0)).get("segments", [])
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("The model returned unreadable JSON.") from exc
+    out = []
+    for item in items if isinstance(items, list) else []:
+        try:
+            step, start, end = int(item["step"]), float(item["start"]), float(item["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        start, end = max(0.0, start), min(duration, end)
+        if 1 <= step <= len(labels) and math.isfinite(start) and math.isfinite(end) and start < end:
+            out.append({"label": labels[step - 1], "start": round(start, 2), "end": round(end, 2)})
+    return out
+
+
+# ----------------------------------------------------------------------------- dataset
+
+def write_json_atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False, encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+        tmp = Path(f.name)
+    tmp.replace(path)
+
+
+class Dataset:
+    def __init__(self, root):
+        self.root = Path(root).expanduser().resolve()
+        info_path = self.root / "meta" / "info.json"
+        if not info_path.is_file():
+            raise ValueError(f"No meta/info.json in {self.root}")
+        self.info = json.loads(info_path.read_text(encoding="utf-8"))
+        self.fps = float(self.info.get("fps") or 30)
+        features = self.info.get("features", {})
+        self.cams = [k for k, v in features.items() if v.get("dtype") == "video" and not HIDDEN_CAMERA.search(k)]
+        if not self.cams:
+            raise ValueError("No head/body camera video feature found (wrist/hand cameras are hidden).")
+        self.v3 = str(self.info.get("codebase_version", "")).startswith("v3")
+        self.episodes = {row["episode_index"]: row for row in self._read_episodes()}
+        if not self.episodes:
+            raise ValueError("No episodes found in meta/.")
+        self.ann_path = self.root / "meta" / "subtask_annotations.json"
+        self.ann = json.loads(self.ann_path.read_text(encoding="utf-8")) if self.ann_path.is_file() else {}
+        self.ann.setdefault("templates", {})
+        self.ann.setdefault("episodes", {})
+
+    def _read_episodes(self):
+        folder = self.root / "meta" / "episodes"
+        files = sorted(folder.rglob("*.parquet")) if folder.is_dir() else []
+        if files:
+            try:
+                import pyarrow.parquet as pq
+            except ImportError as exc:
+                raise ValueError("pyarrow is required to read LeRobot v3 episode tables.") from exc
+            rows = []
+            for f in files:
+                names = [n for n in pq.read_schema(f).names
+                         if n in ("episode_index", "length", "tasks") or n.startswith("videos/")]
+                rows += pq.read_table(f, columns=names).to_pylist()
+            return rows
+        jsonl = self.root / "meta" / "episodes.jsonl"
+        if jsonl.is_file():
+            return [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return []
+
+    def video(self, ep, cam):
+        """Return (mp4 path, offset seconds inside that file, duration seconds) for one episode and camera."""
+        if cam not in self.cams or ep not in self.episodes:
+            raise KeyError("Unknown episode or camera.")
+        row = self.episodes[ep]
+        template = self.info["video_path"]
+        if self.v3:
+            ci, fi = row[f"videos/{cam}/chunk_index"], row[f"videos/{cam}/file_index"]
+            start, end = row[f"videos/{cam}/from_timestamp"], row[f"videos/{cam}/to_timestamp"]
+            path = self.root / template.format(video_key=cam, chunk_index=ci, file_index=fi)
+            return path, float(start), float(end) - float(start)
+        chunk = ep // int(self.info.get("chunks_size", 1000))
+        path = self.root / template.format(video_key=cam, episode_chunk=chunk, episode_index=ep)
+        return path, 0.0, float(row["length"]) / self.fps
+
+    def duration(self, ep):
+        return self.video(ep, self.cams[0])[2]
+
+    def status(self, ep):
+        a = self.ann["episodes"].get(str(ep))
+        return "none" if not a else "approved" if a.get("approved") else "draft"
+
+    def summary(self):
+        eps = []
+        for i in sorted(self.episodes):
+            tasks = self.episodes[i].get("tasks") or []
+            eps.append({"i": i, "dur": round(self.duration(i), 2), "task": tasks[0] if tasks else "",
+                        "status": self.status(i), "n": len(self.ann["episodes"].get(str(i), {}).get("segments", []))})
+        default = self.cams[0]
+        return {"name": self.root.name, "root": str(self.root), "fps": self.fps, "cams": self.cams,
+                "default_cam": default, "episodes": eps, "templates": self.ann["templates"]}
+
+    def save_template(self, name, labels):
+        name, labels = name.strip(), [str(x).strip() for x in labels]
+        if not name or not labels or not all(labels) or len(set(labels)) != len(labels):
+            raise ValueError("Give the template a name and distinct, non-empty labels.")
+        self.ann["templates"][name] = labels
+        write_json_atomic(self.ann_path, self.ann)
+
+    def review(self, ep, template, segments):
+        labels = self.ann["templates"].get(template)
+        if not labels:
+            raise ValueError("Select or create a label template first.")
+        segments = clean_segments(segments)
+        return labels, segments, validate_segments(segments, labels, self.duration(ep))
+
+    def save(self, ep, template, segments, approve):
+        labels, segments, issues = self.review(ep, template, segments)
+        if approve and issues:
+            return issues
+        self.ann["episodes"][str(ep)] = {"template": template, "labels": labels, "segments": segments, "approved": approve}
+        write_json_atomic(self.ann_path, self.ann)
+        return []
+
+
+# ----------------------------------------------------------------------------- AI draft (local Qwen3-VL)
+
+def sample_frames(path, offset, duration, count=24, side=448):
+    import av
+    targets = [duration * (i + 0.5) / count for i in range(count)]
+    frames = []
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        tb = float(stream.time_base)
+        origin = (stream.start_time or 0) * tb
+        container.seek(int((origin + offset) / tb), stream=stream)
+        for frame in container.decode(stream):
+            if frame.time is None:
+                continue
+            t = frame.time - origin - offset
+            if t >= duration:
+                break
+            if t >= targets[len(frames)]:
+                image = frame.to_image()
+                image.thumbnail((side, side))
+                frames.append((t, image))
+                if len(frames) == count:
+                    break
+    if not frames:
+        raise ValueError("No video frames could be read for this episode.")
+    return frames
+
+
+class Drafter:
+    def __init__(self, model_dir):
+        self.dir = Path(model_dir).expanduser().resolve()
+        self.model = self.processor = None
+
+    def ready(self):
+        return (self.dir / "config.json").is_file()
+
+    def _load(self):
+        if not self.ready():
+            raise ValueError(f"Model folder not found: {self.dir}")
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+        self.processor = AutoProcessor.from_pretrained(self.dir, local_files_only=True)
+        self.model = AutoModelForImageTextToText.from_pretrained(
+            self.dir, local_files_only=True, torch_dtype=torch.bfloat16, device_map="auto")
+
+    def draft(self, path, offset, duration, labels):
+        frames = sample_frames(path, offset, duration)
+        steps = "\n".join(f"{i}. {name}" for i, name in enumerate(labels, 1))
+        prompt = (
+            f"You are annotating one robot demonstration filmed by its head camera. It lasts {duration:.1f} seconds. "
+            "The frames below are in time order, each preceded by its timestamp in seconds.\n"
+            f"Subtask steps, in the expected order:\n{steps}\n"
+            "For every step that is clearly visible, give when it starts and ends in seconds from the episode start. "
+            "Leave out any step you cannot verify. Do not invent steps, do not fill idle time, and do not overlap steps.\n"
+            'Answer with JSON only: {"segments":[{"step":1,"start":0.0,"end":1.0}]}'
+        )
+        content = [{"type": "text", "text": prompt}]
+        for t, image in frames:
+            content += [{"type": "text", "text": f"t={t:.1f}s"}, {"type": "image", "image": image}]
+        with GPU_LOCK:
+            if self.model is None:
+                self._load()
+            inputs = self.processor.apply_chat_template(
+                [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
+                return_dict=True, return_tensors="pt").to(self.model.device)
+            out = self.model.generate(**inputs, max_new_tokens=1024, do_sample=False)
+            text = self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+        return parse_draft(text, labels, duration)
+
+
+# ----------------------------------------------------------------------------- http
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, status=200):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def host_ok(self):
+        # Blocks DNS-rebinding: only requests addressed to this machine's loopback are served.
+        return self.headers.get("Host", "").split(":")[0] in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.reply({"error": "Forbidden"}, 403)
+        url = urlparse(self.path)
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        try:
+            if url.path == "/":
+                body = PAGE.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif url.path == "/api/state":
+                ds, model = APP["ds"], APP["model"]
+                self.reply({"dataset": ds.summary() if ds else None, "port": APP["port"],
+                            "model": {"ready": model.ready(), "path": str(model.dir)}})
+            elif url.path == "/api/episode":
+                ds, ep = APP["ds"], int(query["ep"])
+                cams = {}
+                for cam in ds.cams:
+                    _, offset, duration = ds.video(ep, cam)
+                    cams[cam] = {"url": f"/video?ep={ep}&cam={cam}", "offset": offset, "duration": duration}
+                self.reply({"cams": cams, "annotation": ds.ann["episodes"].get(str(ep))})
+            elif url.path == "/video":
+                self.send_video(APP["ds"].video(int(query["ep"]), query["cam"])[0])
+            else:
+                self.reply({"error": "Not found"}, 404)
+        except (KeyError, ValueError, AttributeError, TypeError, FileNotFoundError) as exc:
+            self.reply({"error": f"{type(exc).__name__}: {exc}"}, 400)
+
+    def do_POST(self):
+        if not self.host_ok() or self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+            return self.reply({"error": "Forbidden"}, 403)
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            path = urlparse(self.path).path
+            with LOCK:
+                if path == "/api/load":
+                    APP["ds"] = Dataset(req["path"])
+                    return self.reply(APP["ds"].summary())
+                ds = APP["ds"]
+                if ds is None:
+                    raise ValueError("Load a dataset first.")
+                if path == "/api/template":
+                    ds.save_template(req["name"], req["labels"])
+                    return self.reply({"templates": ds.ann["templates"]})
+                ep = int(req["ep"])
+                if path == "/api/check":
+                    return self.reply({"issues": ds.review(ep, req["template"], req["segments"])[2]})
+                if path == "/api/save":
+                    issues = ds.save(ep, req["template"], req["segments"], bool(req["approve"]))
+                    return self.reply({"issues": issues, "status": ds.status(ep)}, 422 if issues else 200)
+                if path == "/api/draft":
+                    labels = ds.ann["templates"].get(req["template"])
+                    if not labels:
+                        raise ValueError("Select or create a label template first.")
+                    video, offset, duration = ds.video(ep, req["cam"])
+            if path == "/api/draft":  # slow: run outside LOCK so the UI stays responsive
+                segs = APP["model"].draft(video, offset, duration, labels)
+                return self.reply({"segments": segs, "issues": validate_segments(segs, labels, duration)})
+            self.reply({"error": "Not found"}, 404)
+        except (KeyError, ValueError, TypeError, OSError, ImportError, RuntimeError) as exc:
+            self.reply({"error": f"{type(exc).__name__}: {exc}"}, 400)
+
+    def send_video(self, path):
+        size = path.stat().st_size
+        start, end, status = 0, size - 1, 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+        if match:
+            a, b = match.groups()
+            if a:
+                start, end = int(a), min(int(b), size - 1) if b else size - 1
+            elif b:
+                start = max(0, size - int(b))
+            status = 206
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with path.open("rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # browser closed or re-seeked the stream
+
+
+def selftest():
+    labels = ["reach", "grasp", "place"]
+    seg = lambda n, a, b: {"label": n, "start": a, "end": b}
+    assert validate_segments([seg("reach", 0, 1), seg("grasp", 1, 2), seg("place", 2, 3)], labels, 3) == []
+    assert "Segments overlap." in validate_segments([seg("reach", 0, 2), seg("grasp", 1, 3), seg("place", 3, 4)], labels, 4)
+    assert "Labels are out of template order." in validate_segments(
+        [seg("grasp", 0, 1), seg("reach", 1, 2), seg("place", 2, 3)], labels, 3)
+    assert "Missing label: place" in validate_segments([seg("reach", 0, 1), seg("grasp", 1, 2)], labels, 3)
+    assert validate_segments([seg("reach", 0, 5), seg("grasp", 5, 6), seg("place", 6, 7)], labels, 3)[-1].startswith("Each")
+    got = parse_draft('```json\n{"segments":[{"step":1,"start":0,"end":2},{"step":9,"start":0,"end":1},'
+                      '{"step":2,"start":2.5,"end":99}]}\n```', labels, 10)
+    assert got == [seg("reach", 0.0, 2.0), seg("grasp", 2.5, 10.0)], got
+    print("selftest ok")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dataset", help="LeRobot dataset folder (can also be entered in the page)")
+    parser.add_argument("--model", default=str(DEFAULT_MODEL), help="local Qwen3-VL folder (default: ./models/Qwen3-VL-8B-Instruct)")
+    parser.add_argument("--port", type=int, default=7861)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
+    args = parser.parse_args()
+    if args.selftest:
+        return selftest()
+    APP["model"] = Drafter(args.model)
+    if args.dataset:
+        APP["ds"] = Dataset(args.dataset)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    APP["port"] = server.server_address[1]
+    url = f"http://127.0.0.1:{APP['port']}/"
+    print(f"Subtask label GUI: {url}  (offline, loopback only)  model: {APP['model'].dir}")
+    if not args.no_browser:
+        threading.Timer(0.5, webbrowser.open, [url]).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+# ----------------------------------------------------------------------------- page
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Subtask Labeler</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0d1117;--panel:#141922;--panel2:#1a212c;--line:#252d3a;--text:#e7ebf1;--mute:#8793a6;--acc:#5b9dff;
+--ok:#3fb68b;--warn:#e5a93d;--bad:#ef6a6a;--r:10px;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer;transition:.12s}
+button:hover:not(:disabled){border-color:#3a475a;background:#212a37}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--acc);border-color:var(--acc);color:#06101f;font-weight:600}
+button.primary:hover:not(:disabled){background:#7ab0ff;border-color:#7ab0ff}
+button.ghost{background:transparent}
+input,select,textarea{background:#0f141b;border:1px solid var(--line);border-radius:8px;padding:6px 9px;min-width:0}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--acc);outline-offset:-1px}
+.mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+#app{display:grid;grid-template-rows:54px 1fr;height:100%}
+header{display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:15px;margin:0 6px 0 0;letter-spacing:.2px}
+header h1 b{color:var(--acc)}
+#path{flex:1;max-width:560px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid var(--line);border-radius:99px;color:var(--mute);font-size:12px;white-space:nowrap}
+.pill i{width:7px;height:7px;border-radius:50%;background:var(--mute)}
+.pill.ok i{background:var(--ok)}.pill.warn i{background:var(--warn)}
+#toast{margin-left:auto;color:var(--mute);font-size:13px;max-width:34%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#toast.err{color:var(--bad)}#toast.good{color:var(--ok)}
+main{display:grid;grid-template-columns:268px minmax(0,1fr) 352px;min-height:0}
+aside,section.side{background:var(--panel);min-height:0;display:flex;flex-direction:column}
+aside{border-right:1px solid var(--line)}section.side{border-left:1px solid var(--line);overflow:auto}
+.h{padding:12px 14px 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:var(--mute);display:flex;align-items:center;justify-content:space-between}
+.chips{display:flex;gap:6px;padding:0 14px 10px}
+.chip{padding:3px 10px;font-size:12px;border-radius:99px}
+.chip.on{background:#233654;border-color:var(--acc);color:#cfe1ff}
+#eps{overflow-y:auto;overflow-x:hidden;flex:1;padding:0 8px 10px}
+.ep{display:grid;grid-template-columns:10px 1fr auto;gap:8px;align-items:center;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.ep:hover{background:var(--panel2)}.ep.on{background:#1d2a41;border-color:#2c4a7a}
+.dot{width:8px;height:8px;border-radius:50%;background:#394456}.dot.draft{background:var(--warn)}.dot.approved{background:var(--ok)}
+.ep .t{font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ep .n{font-weight:600}
+#center{display:flex;flex-direction:column;min-width:0;min-height:0;padding:14px 16px;gap:10px}
+#stage{flex:1;min-height:0;background:#000;border-radius:var(--r);border:1px solid var(--line);display:grid;place-items:center;position:relative;overflow:hidden}
+#vid{max-width:100%;max-height:100%;display:block}
+#empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--mute);padding:30px}
+#empty h2{color:var(--text);font-weight:600;margin:0 0 6px}
+.bar{display:flex;align-items:center;gap:10px}
+.bar .time{margin-left:4px;color:var(--text)}.bar .time span{color:var(--mute)}
+#cam{max-width:260px}
+#tl{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px 8px;user-select:none}
+#ruler{position:relative;height:16px;color:var(--mute);font-size:11px}
+#ruler span{position:absolute;transform:translateX(-50%)}
+#ruler span:first-child{transform:none}
+#track{position:relative;height:46px;background:#0f141b;border-radius:8px;border:1px solid var(--line);touch-action:none;cursor:text;overflow:hidden}
+.seg{position:absolute;top:5px;bottom:5px;border-radius:6px;background:color-mix(in srgb,var(--c) 38%,#0f141b);border:1px solid var(--c);
+display:flex;align-items:center;min-width:6px;cursor:pointer}
+.seg.sel{box-shadow:0 0 0 2px #fff6;background:color-mix(in srgb,var(--c) 58%,#0f141b)}
+.seg .name{flex:1;padding:0 8px;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
+.seg .hd{position:absolute;top:0;bottom:0;width:8px;cursor:ew-resize}.seg .hd.l{left:-1px}.seg .hd.r{right:-1px}
+.seg .hd::after{content:"";position:absolute;top:30%;bottom:30%;left:3px;width:2px;border-radius:2px;background:var(--c)}
+#ph{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none;box-shadow:0 0 0 1px #0008}
+#hint{margin-top:8px;color:var(--mute);font-size:12px}
+kbd{background:var(--panel2);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:0 5px;font-size:11px}
+.box{padding:0 14px 14px;display:flex;flex-direction:column;gap:8px;border-bottom:1px solid var(--line)}
+.box .row2{display:flex;gap:8px}.box .row2>*{flex:1}
+textarea{resize:vertical;min-height:70px}
+#segs{display:flex;flex-direction:column;gap:6px;padding:0 14px 8px}
+.row select{grid-column:2/-1}.row::before{grid-row:1/3}
+.row{display:grid;grid-template-columns:6px 1fr 1fr auto;gap:6px;align-items:center;padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);cursor:pointer}
+.row.sel{border-color:var(--acc)}
+.row::before{content:"";align-self:stretch;border-radius:4px;background:var(--c)}
+.row input{padding:4px 6px;width:100%}
+.row .acts{display:flex;gap:2px}.row .acts button{padding:2px 7px;font-size:12px}
+.segnone{padding:6px 16px 10px;color:var(--mute);font-size:13px}
+#issues{margin:0 14px 10px;padding:9px 12px;border-radius:8px;font-size:13px;display:none;background:#2a1a1d;border:1px solid #5b2b32;color:#ffc9c9}
+#issues.ok{background:#14261f;border-color:#235a45;color:#bff0dc}
+#issues ul{margin:0;padding-left:18px}
+.actions{padding:12px 14px;display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;border-top:1px solid var(--line);position:sticky;bottom:0;background:var(--panel)}
+.actions .wide{grid-column:1/-1}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid #fff4;border-top-color:#fff;border-radius:50%;animation:s .8s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes s{to{transform:rotate(1turn)}}
+#dirty{color:var(--warn);font-size:12px;text-transform:none;letter-spacing:0}
+@media(max-width:1100px){main{grid-template-columns:220px minmax(0,1fr) 320px}}
+</style></head>
+<body><div id="app">
+<header>
+ <h1>Subtask <b>Labeler</b></h1>
+ <input id="path" placeholder="Local LeRobot dataset folder, e.g. /data/rby1_pick_place" spellcheck="false">
+ <button id="load" class="primary">Load</button>
+ <span class="pill ok" id="offline"><i></i>Offline · local only</span>
+ <span class="pill" id="modelpill"><i></i>Qwen3-VL</span>
+ <div id="toast"></div>
+</header>
+<main>
+ <aside>
+  <div class="h"><span id="dsname">Episodes</span><span id="epcount"></span></div>
+  <div class="chips" id="chips">
+   <button class="chip on" data-f="all">All</button><button class="chip" data-f="review">Needs review</button><button class="chip" data-f="approved">Approved</button>
+  </div>
+  <div id="eps"></div>
+ </aside>
+ <div id="center">
+  <div class="bar"><select id="cam" title="Camera"></select>
+   <span class="mono time" id="ep">–</span><span style="flex:1"></span>
+   <span class="mono time"><b id="tcur">0.00</b> <span>/ <span id="tdur">0.00</span> s</span></span></div>
+  <div id="stage">
+   <video id="vid" preload="auto" muted playsinline></video>
+   <div id="empty"><div><h2>No dataset loaded</h2>Enter a local LeRobot folder above and press Load.<br>Only the head camera is shown; the wrist camera is hidden.</div></div>
+  </div>
+  <div class="bar">
+   <button id="play" class="primary" style="width:84px">▶ Play</button>
+   <button id="bk" title="Back 1 frame (←)">◀︎ ‹</button><button id="fw" title="Forward 1 frame (→)">› ▶︎</button>
+   <select id="rate" title="Speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option><option>4</option></select>
+   <span style="flex:1"></span>
+   <button id="add" title="Add subtask at playhead (A)">＋ Add subtask</button>
+  </div>
+  <div id="tl"><div id="ruler"></div><div id="track"><div id="ph"></div></div>
+   <div id="hint"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> frame (<kbd>Shift</kbd> 1 s) · <kbd>A</kbd> add · <kbd>S</kbd>/<kbd>E</kbd> set selected start/end to playhead · drag segment edges to trim · <kbd>Ctrl</kbd>+<kbd>S</kbd> save draft</div></div>
+ </div>
+ <section class="side">
+  <div class="h"><span>Label template</span></div>
+  <div class="box">
+   <select id="tplsel"></select>
+   <input id="tplname" placeholder="Template name">
+   <textarea id="tpllabels" placeholder="One label per line, in order&#10;reach&#10;grasp&#10;place" spellcheck="false"></textarea>
+   <button id="tplsave">Save template</button>
+  </div>
+  <div class="h"><span>Subtasks</span><span id="dirty"></span></div>
+  <div id="segs"></div>
+  <div id="issues"></div>
+  <div class="actions">
+   <button id="draft" class="wide">✨ Generate AI draft</button>
+   <button id="check">Check labels</button><button id="save">Save draft</button>
+   <button id="accept" class="primary wide">Accept episode</button>
+  </div>
+ </section>
+</main></div>
+<script>
+const $=id=>document.getElementById(id);
+const COLORS=['#5b9dff','#3fb68b','#e5a93d','#c678dd','#ef6a6a','#4fd1d9','#f08c4a','#a3d35f'];
+const S={ds:null,model:null,ep:null,cam:null,info:null,tpl:'',segs:[],sel:-1,dirty:false,filter:'all'};
+const el=(t,p={},k=[])=>{const n=Object.assign(document.createElement(t),p);n.append(...k);return n};
+const v=$('vid'),track=$('track');
+const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
+const labels=()=>(S.ds&&S.ds.templates[S.tpl])||[];
+const colorOf=l=>{const i=labels().indexOf(l);return COLORS[(i<0?COLORS.length-1:i)%COLORS.length]};
+const cinfo=()=>S.info&&S.info.cams[S.cam];
+const dur=()=>cinfo()?cinfo().duration:0;
+const cur=()=>cinfo()?clamp(v.currentTime-cinfo().offset,0,dur()):0;
+function toast(msg,kind=''){const t=$('toast');t.textContent=msg;t.className=kind}
+async function api(path,body){
+  const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({error:'Bad response'}));
+  if(!r.ok){const e=new Error(j.error||'Request failed');e.data=j;throw e}
+  return j}
+const fmt=x=>x.toFixed(2);
+
+// ---- dataset / episodes
+async function boot(){
+  const st=await api('/api/state');
+  const m=$('modelpill');m.className='pill '+(st.model.ready?'ok':'warn');
+  m.title=st.model.path;m.lastChild.textContent=st.model.ready?' Qwen3-VL ready':' Qwen3-VL folder missing';
+  S.model=st.model;$('path').value=localStorage.lastPath||'';
+  $('offline').lastChild.textContent=' Offline · 127.0.0.1:'+st.port;
+  if(st.dataset)adopt(st.dataset)
+}
+function adopt(ds){
+  S.ds=ds;S.cam=S.cam&&ds.cams.includes(S.cam)?S.cam:ds.default_cam;S.ep=null;S.info=null;S.segs=[];S.sel=-1;S.dirty=false;
+  $('path').value=ds.root;localStorage.lastPath=ds.root;$('dsname').textContent=ds.name;
+  $('cam').replaceChildren(...ds.cams.map(c=>new Option(c.replace('observation.images.',''),c)));$('cam').value=S.cam;
+  $('cam').disabled=ds.cams.length<2;
+  S.tpl=Object.keys(ds.templates)[0]||'';
+  renderEpisodes();renderTemplates();renderSegs();renderTimeline();
+  const first=ds.episodes.find(e=>e.status!=='approved')||ds.episodes[0];if(first)openEpisode(first.i,true)
+}
+$('load').onclick=async()=>{
+  const p=$('path').value.trim();if(!p)return;
+  if(S.dirty&&!confirm('Discard unsaved changes?'))return;
+  try{toast('Loading…');adopt(await api('/api/load',{path:p}));toast('Loaded '+S.ds.episodes.length+' episodes','good')}
+  catch(e){toast(e.message,'err')}};
+$('path').onkeydown=e=>{if(e.key==='Enter')$('load').click()};
+function renderEpisodes(){
+  const list=$('eps');list.replaceChildren();if(!S.ds)return;
+  const eps=S.ds.episodes.filter(e=>S.filter==='all'||(S.filter==='approved'?e.status==='approved':e.status!=='approved'));
+  $('epcount').textContent=eps.length+' / '+S.ds.episodes.length;
+  eps.forEach(e=>{
+    const row=el('div',{className:'ep'+(e.i===S.ep?' on':''),title:e.status},[
+      el('span',{className:'dot '+e.status}),
+      el('div',{},[el('div',{className:'n',textContent:'Episode '+e.i}),el('div',{className:'t',textContent:e.task||'—'})]),
+      el('span',{className:'mono t',textContent:e.dur.toFixed(1)+'s'})]);
+    row.onclick=()=>openEpisode(e.i);list.append(row);
+    if(e.i===S.ep)requestAnimationFrame(()=>row.scrollIntoView({block:'nearest'}))})}
+document.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{
+  S.filter=c.dataset.f;document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('on',x===c));renderEpisodes()});
+async function openEpisode(i,force){
+  if(!force&&S.dirty&&!confirm('Discard unsaved changes?'))return;
+  try{
+    S.info=await api('/api/episode?ep='+i);S.ep=i;S.sel=-1;
+    const a=S.info.annotation;
+    if(a&&S.ds.templates[a.template])S.tpl=a.template;
+    S.segs=a?a.segments.map(s=>({...s})):[];setDirty(false);
+    renderTemplates();renderEpisodes();renderSegs();renderTimeline();showIssues(null);
+    await loadVideo(0);$('ep').textContent='Episode '+i;$('empty').style.display='none'}
+  catch(e){toast(e.message,'err')}}
+$('cam').onchange=async()=>{S.cam=$('cam').value;await loadVideo(cur());renderTimeline()};
+function loadVideo(t){
+  const c=cinfo();if(!c)return Promise.resolve();
+  const go=()=>{v.currentTime=c.offset+clamp(t,0,c.duration);tick()};
+  if(v.dataset.src===c.url){go();return Promise.resolve()}
+  return new Promise(res=>{
+    v.onloadedmetadata=()=>{go();res()};v.onerror=()=>{toast('Browser cannot decode this video (codec?).','err');res()};
+    v.dataset.src=c.url;v.src=c.url;v.playbackRate=+$('rate').value})}
+
+// ---- player + timeline
+function seek(t){if(!cinfo())return;v.currentTime=cinfo().offset+clamp(t,0,dur());tick()}
+function tick(){
+  const d=dur(),t=cur();$('tcur').textContent=fmt(t);$('tdur').textContent=fmt(d);
+  $('ph').style.left=d?(t/d*100)+'%':'0';
+  if(!v.paused&&d&&v.currentTime>=cinfo().offset+d){v.pause();seek(d)}
+  $('play').textContent=v.paused?'▶ Play':'❚❚ Pause'}
+(function loop(){tick();requestAnimationFrame(loop)})();
+const toggle=()=>{if(!cinfo())return;v.paused?(cur()>=dur()-0.02&&seek(0),v.play()):v.pause()};
+$('play').onclick=toggle;v.onclick=toggle;
+$('rate').onchange=()=>v.playbackRate=+$('rate').value;
+const step=(dir,big)=>{v.pause();seek(cur()+dir*(big?1:1/S.ds.fps))};
+$('bk').onclick=()=>step(-1);$('fw').onclick=()=>step(1);
+function renderRuler(){
+  const d=dur(),r=$('ruler');r.replaceChildren();if(!d)return;
+  const stepS=[1,2,5,10,15,30,60,120].find(s=>d/s<=12)||120;
+  for(let t=0;t<=d;t+=stepS)r.append(el('span',{className:'mono',textContent:t+'s'}));
+  [...r.children].forEach((n,i)=>n.style.left=(i*stepS/d*100)+'%')}
+function renderTimeline(){
+  renderRuler();track.querySelectorAll('.seg').forEach(n=>n.remove());const d=dur();if(!d)return;
+  S.segs.forEach((s,i)=>{
+    const b=el('div',{className:'seg'+(i===S.sel?' sel':''),title:s.label+'  '+fmt(s.start)+' – '+fmt(s.end)},
+      [el('span',{className:'hd l'}),el('span',{className:'name',textContent:s.label}),el('span',{className:'hd r'})]);
+    b.style.left=(s.start/d*100)+'%';b.style.width=Math.max(.3,(s.end-s.start)/d*100)+'%';
+    b.style.setProperty('--c',colorOf(s.label));b.dataset.i=i;track.append(b)})}
+function drag(e,move){
+  track.setPointerCapture(e.pointerId);
+  const up=()=>{track.removeEventListener('pointermove',move);track.removeEventListener('pointerup',up)};
+  track.addEventListener('pointermove',move);track.addEventListener('pointerup',up)}
+track.addEventListener('pointerdown',e=>{
+  const d=dur();if(!d)return;const rect=track.getBoundingClientRect();
+  const at=ev=>clamp((ev.clientX-rect.left)/rect.width*d,0,d);
+  const seg=e.target.closest('.seg');
+  if(seg&&e.target.classList.contains('hd')){
+    const s=S.segs[+seg.dataset.i],side=e.target.classList.contains('l')?'start':'end';select(+seg.dataset.i,false);
+    drag(e,ev=>{const t=Math.round(at(ev)*100)/100;
+      if(side==='start')s.start=Math.min(t,s.end-.05);else s.end=Math.max(t,s.start+.05);
+      setDirty(true);renderTimeline();renderSegs();seek(side==='start'?s.start:s.end)})
+  }else{
+    if(seg)select(+seg.dataset.i,false);
+    v.pause();seek(at(e));drag(e,ev=>seek(at(ev)))}});
+
+// ---- segments
+function setDirty(x){S.dirty=x;$('dirty').textContent=x?'● unsaved':''}
+function select(i,jump=true){S.sel=i;renderSegs();renderTimeline();if(jump&&S.segs[i])seek(S.segs[i].start)}
+function addSegment(){
+  if(!cinfo()||!labels().length){toast('Create/select a label template first.','err');return}
+  const used=new Set(S.segs.map(s=>s.label)),t=cur();
+  const label=labels().find(l=>!used.has(l))||labels()[0];
+  S.segs.push({label,start:Math.round(t*100)/100,end:Math.round(Math.min(dur(),t+1)*100)/100});
+  S.sel=S.segs.length-1;setDirty(true);renderSegs();renderTimeline()}
+$('add').onclick=addSegment;
+function renderSegs(){
+  const box=$('segs');box.replaceChildren();
+  if(!S.segs.length)box.append(el('div',{className:'segnone',textContent:'No subtasks yet. Press “＋ Add subtask” or generate an AI draft.'}));
+  S.segs.forEach((s,i)=>{
+    const row=el('div',{className:'row'+(i===S.sel?' sel':'')});row.style.setProperty('--c',colorOf(s.label));
+    const sel=el('select');labels().forEach(l=>sel.append(new Option(l,l)));
+    if(!labels().includes(s.label))sel.append(new Option(s.label+' (unknown)',s.label));sel.value=s.label;
+    sel.onchange=()=>{s.label=sel.value;setDirty(true);renderSegs();renderTimeline()};
+    const num=k=>{const n=el('input',{type:'number',step:'0.01',min:'0',value:fmt(s[k]),title:k});
+      n.onchange=()=>{s[k]=Math.round((parseFloat(n.value)||0)*100)/100;setDirty(true);renderTimeline()};return n};
+    const btn=(txt,tip,fn)=>{const b=el('button',{className:'ghost',textContent:txt,title:tip});b.onclick=e=>{e.stopPropagation();fn()};return b};
+    const setTo=k=>()=>{s[k]=Math.round(cur()*100)/100;setDirty(true);renderSegs();renderTimeline()};
+    row.append(sel,num('start'),num('end'),el('div',{className:'acts'},[
+      btn('⇤','Start = playhead (S)',setTo('start')),btn('⇥','End = playhead (E)',setTo('end')),
+      btn('✕','Delete',()=>{S.segs.splice(i,1);S.sel=-1;setDirty(true);renderSegs();renderTimeline()})]));
+    row.onclick=e=>{if(!['INPUT','SELECT','OPTION'].includes(e.target.tagName))select(i)};box.append(row)})}
+function showIssues(list){
+  const b=$('issues');if(list===null){b.style.display='none';return}
+  b.style.display='block';b.className=list.length?'':'ok';b.replaceChildren();
+  if(!list.length)b.textContent='✓ All checks pass.';else b.append(el('ul',{},list.map(x=>el('li',{textContent:x}))))}
+
+// ---- templates
+function renderTemplates(){
+  const names=Object.keys(S.ds?S.ds.templates:{});const sel=$('tplsel');
+  sel.replaceChildren(...names.map(n=>new Option(n,n)),new Option('＋ New template',''));
+  sel.value=names.includes(S.tpl)?S.tpl:'';
+  $('tplname').value=sel.value;$('tpllabels').value=labels().join('\n')}
+$('tplsel').onchange=()=>{S.tpl=$('tplsel').value;renderTemplates();renderSegs();renderTimeline()};
+$('tplsave').onclick=async()=>{
+  try{const r=await api('/api/template',{name:$('tplname').value,labels:$('tpllabels').value.split('\n').map(x=>x.trim()).filter(Boolean)});
+    S.ds.templates=r.templates;S.tpl=$('tplname').value.trim();renderTemplates();renderSegs();renderTimeline();toast('Template saved','good')}
+  catch(e){toast(e.message,'err')}};
+
+// ---- actions
+const payload=()=>({ep:S.ep,template:S.tpl,cam:S.cam,segments:S.segs});
+function ready(){if(S.ep===null){toast('Load a dataset and pick an episode.','err');return false}return true}
+$('check').onclick=async()=>{if(!ready())return;
+  try{showIssues((await api('/api/check',payload())).issues)}catch(e){toast(e.message,'err')}};
+async function save(approve){
+  if(!ready())return;
+  try{const r=await api('/api/save',{...payload(),approve});
+    const e=S.ds.episodes.find(x=>x.i===S.ep);e.status=r.status;e.n=S.segs.length;
+    setDirty(false);showIssues(approve?[]:null);renderEpisodes();toast(approve?'Episode accepted':'Draft saved','good');
+    if(approve){const next=S.ds.episodes.find(x=>x.i>S.ep&&x.status!=='approved');if(next&&confirm('Open next episode needing review ('+next.i+')?'))openEpisode(next.i,true)}}
+  catch(e){if(e.data&&e.data.issues)showIssues(e.data.issues);toast(e.data&&e.data.issues?'Fix the listed problems to accept.':e.message,'err')}}
+$('save').onclick=()=>save(false);$('accept').onclick=()=>save(true);
+$('draft').onclick=async()=>{
+  if(!ready())return;
+  if(S.segs.length&&!confirm('Replace the current subtasks with an AI draft?'))return;
+  const b=$('draft'),old=b.textContent;b.disabled=true;b.replaceChildren(el('span',{className:'spin'}),'Qwen3-VL is reading frames…');
+  toast('Running locally on GPU — the first run loads the model and can take a while.');
+  try{const r=await api('/api/draft',payload());S.segs=r.segments;S.sel=-1;setDirty(true);renderSegs();renderTimeline();showIssues(r.issues);
+    toast(r.segments.length?'Draft ready — check the boundaries, then Accept.':'The model found no verifiable steps.','good')}
+  catch(e){toast(e.message,'err')}
+  finally{b.disabled=false;b.textContent=old}};
+
+// ---- keyboard
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey&&e.key==='s'){e.preventDefault();save(false);return}
+  if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||e.ctrlKey||e.metaKey)return;
+  const s=S.segs[S.sel];
+  if(e.key===' '){e.preventDefault();toggle()}
+  else if(e.key==='ArrowLeft'){e.preventDefault();step(-1,e.shiftKey)}
+  else if(e.key==='ArrowRight'){e.preventDefault();step(1,e.shiftKey)}
+  else if(e.key==='a'||e.key==='A')addSegment();
+  else if((e.key==='s'||e.key==='S')&&s){s.start=Math.round(cur()*100)/100;setDirty(true);renderSegs();renderTimeline()}
+  else if((e.key==='e'||e.key==='E')&&s){s.end=Math.round(cur()*100)/100;setDirty(true);renderSegs();renderTimeline()}});
+window.addEventListener('beforeunload',e=>{if(S.dirty){e.preventDefault();e.returnValue=''}});
+boot().catch(e=>toast(e.message,'err'));
+</script></body></html>
+"""
+
+if __name__ == "__main__":
+    main()
