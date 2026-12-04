@@ -30,6 +30,7 @@ GAP_TOL = 0.05  # seconds; edge-drag rounding must not count as a gap
 HIDDEN_CAMERA = re.compile(r"wrist|hand", re.I)  # only the head/body camera is shown
 LOCK = threading.RLock()
 GPU_LOCK = threading.Lock()
+BATCH = {"running": False, "stop": False, "done": 0, "total": 0, "current": None, "failed": []}
 APP = {"ds": None, "model": None, "models": {}, "port": 0, "load_4bit": False}
 
 
@@ -101,7 +102,7 @@ def fill_gaps(segs, duration):
     midpoint of their gap/overlap. A step the model skipped is not invented; it stays missing for the human."""
     segs = sorted(segs, key=lambda s: s["start"])
     if segs:
-        segs[0]["start"], segs[-1]["end"] = 0.0, round(duration, 2)
+        segs[0]["start"], segs[-1]["end"] = 0.0, math.floor(duration * 100) / 100  # floor: rounding up would pass the video end
         for a, b in zip(segs, segs[1:]):
             a["end"] = b["start"] = round((a["end"] + b["start"]) / 2, 2)
     return [s for s in segs if s["start"] < s["end"]]
@@ -309,6 +310,29 @@ class Drafter:
         return parse_draft(text, labels, duration)
 
 
+def run_batch(ds, template, labels, cam):
+    """Draft every episode that has no annotation yet; never touches drafts or approved work."""
+    with LOCK:
+        todo = [ep for ep in sorted(ds.episodes) if ds.status(ep) == "none"]
+    BATCH.update(running=True, stop=False, done=0, total=len(todo), current=None, failed=[])
+    try:
+        for ep in todo:
+            if BATCH["stop"]:
+                break
+            BATCH["current"] = ep
+            try:
+                video, offset, duration = ds.video(ep, cam)
+                segs = APP["model"].draft(video, offset, duration, labels)
+                with LOCK:
+                    if ds.status(ep) == "none":  # the user may have saved it meanwhile
+                        ds.save(ep, template, segs, False)
+            except Exception as exc:  # keep going: one bad episode (OOM, unreadable video) must not stop the batch
+                BATCH["failed"].append(f"Episode {ep}: {type(exc).__name__}: {exc}")
+            BATCH["done"] += 1
+    finally:
+        BATCH["running"], BATCH["current"] = False, None
+
+
 def find_models(extra=None):
     """name -> folder for every model under ./models (plus the --model folder)."""
     found = {p.name: p for p in sorted(MODELS_DIR.iterdir()) if (p / "config.json").is_file()} if MODELS_DIR.is_dir() else {}
@@ -356,6 +380,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({"dataset": ds.summary() if ds else None, "port": APP["port"],
                             "model": {"ready": model.ready(), "path": str(model.dir), "name": model.name},
                             "models": list(APP["models"])})
+            elif url.path == "/api/batch":
+                self.reply(dict(BATCH))
             elif url.path == "/api/episode":
                 ds, ep = APP["ds"], int(query["ep"])
                 cams = {}
@@ -381,6 +407,8 @@ class Handler(BaseHTTPRequestHandler):
                     APP["ds"] = Dataset(req["path"])
                     return self.reply(APP["ds"].summary())
                 if path == "/api/model":
+                    if BATCH["running"]:
+                        raise ValueError("Wait for the batch draft to finish before switching models.")
                     if req["name"] not in APP["models"]:
                         raise ValueError("Unknown model.")
                     if APP["model"].name != req["name"]:
@@ -393,6 +421,22 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/template":
                     ds.save_template(req["name"], req["labels"])
                     return self.reply({"templates": ds.ann["templates"]})
+                if path == "/api/draftstop":
+                    BATCH["stop"] = True
+                    return self.reply(dict(BATCH))
+                if path == "/api/draftall":
+                    labels = ds.ann["templates"].get(req["template"])
+                    if not labels:
+                        raise ValueError("Select or create a label template first.")
+                    if BATCH["running"]:
+                        raise ValueError("A batch draft is already running.")
+                    if not APP["model"].ready():
+                        raise ValueError(f"Model folder not found: {APP['model'].dir}")
+                    if req["cam"] not in ds.cams:
+                        raise ValueError("Unknown camera.")
+                    BATCH["running"] = True  # claim now so a double click cannot start two workers
+                    threading.Thread(target=run_batch, args=(ds, req["template"], labels, req["cam"]), daemon=True).start()
+                    return self.reply(dict(BATCH))
                 ep = int(req["ep"])
                 if path == "/api/check":
                     return self.reply({"issues": ds.review(ep, req["template"], req["segments"])[2]})
@@ -460,6 +504,8 @@ def selftest():
     got = parse_draft('```json\n{"segments":[{"step":1,"start":0,"end":2},{"step":9,"start":0,"end":1},'
                       '{"step":2,"start":2.5,"end":99}]}\n```', labels, 10)
     assert got == [seg("reach", 0.0, 2.25), seg("grasp", 2.25, 10.0)], got
+    d = parse_draft('{"segments":[{"step":1,"start":1,"end":3},{"step":2,"start":4,"end":9}]}', labels, 18.476)
+    assert validate_segments(d, labels, 18.476) == [] or validate_segments(d, ["reach", "grasp"], 18.476) == [], d
     assert any("Gaps" in i for i in validate_segments([seg("reach", 0, 1), seg("grasp", 2, 3), seg("place", 3, 3.5)], labels, 4))
     assert not any("Gaps" in i for i in validate_segments([seg("reach", 0, 1), seg("grasp", 1, 2), seg("place", 2, 3)], labels, 3))
     print("selftest ok")
@@ -531,6 +577,7 @@ aside{border-right:1px solid var(--line)}section.side{border-left:1px solid var(
 .h{padding:12px 14px 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:var(--mute);display:flex;align-items:center;justify-content:space-between}
 .chips{display:flex;gap:6px;padding:0 14px 10px}
 .chip{padding:3px 10px;font-size:12px;border-radius:99px}
+.batch{padding:0 14px 10px}.batch button{width:100%;font-size:12px}#bprog{font-size:12px;color:var(--mute);margin-top:6px}#bprog .bad{color:#ff8f8f}
 .chip.on{background:#233654;border-color:var(--acc);color:#cfe1ff}
 #eps{overflow-y:auto;overflow-x:hidden;flex:1;padding:0 8px 10px}
 .ep{display:grid;grid-template-columns:10px 1fr auto;gap:8px;align-items:center;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
@@ -597,6 +644,7 @@ textarea{resize:vertical;min-height:70px}
   <div class="chips" id="chips">
    <button class="chip on" data-f="all">All</button><button class="chip" data-f="review">Needs review</button><button class="chip" data-f="approved">Approved</button>
   </div>
+  <div class="batch"><button id="batch">Draft all unlabeled</button><div id="bprog"></div></div>
   <div id="eps"></div>
  </aside>
  <div id="center">
@@ -665,7 +713,8 @@ async function boot(){
   sel.value=st.model.name;
   S.model=st.model;$('path').value=localStorage.lastPath||'';
   $('offline').lastChild.textContent=' Offline · 127.0.0.1:'+st.port;
-  if(st.dataset)adopt(st.dataset)
+  if(st.dataset)adopt(st.dataset);
+  const b=await api('/api/batch');if(b.running){showBatch(b);poll=setInterval(()=>pollBatch().catch(e=>toast(e.message,'err')),2000)}
 }
 function adopt(ds){
   S.ds=ds;S.cam=S.cam&&ds.cams.includes(S.cam)?S.cam:ds.default_cam;S.ep=null;S.info=null;S.segs=[];S.sel=-1;S.dirty=false;
@@ -824,6 +873,32 @@ $('draft').onclick=async()=>{
     toast(r.segments.length?'Draft ready — check the boundaries, then Accept.':'The model found no verifiable steps.','good')}
   catch(e){toast(e.message,'err')}
   finally{b.disabled=false;b.textContent=old}};
+
+// ---- batch draft
+let poll=null;
+function showBatch(b){
+  const btn=$('batch');btn.textContent=b.running?'Stop after this episode':'Draft all unlabeled';
+  const p=$('bprog');p.replaceChildren();
+  if(b.total||b.running)p.append(b.running?`Drafting ${b.done} / ${b.total}…`:`Done ${b.done} / ${b.total}${b.failed.length?'':' ✓'}`);
+  b.failed.forEach(f=>p.append(el('div',{className:'bad',textContent:f})))}
+async function pollBatch(){
+  const b=await api('/api/batch');showBatch(b);
+  const st=await api('/api/state');if(st.dataset&&S.ds&&st.dataset.root===S.ds.root){S.ds.episodes=st.dataset.episodes;renderEpisodes()}
+  if(b.running)return;
+  clearInterval(poll);poll=null;
+  if(S.ep!==null&&!S.dirty)openEpisode(S.ep,true);
+  toast(b.failed.length?'Batch finished with '+b.failed.length+' failed.':'Batch draft finished — review each episode, then Accept.',b.failed.length?'err':'good')}
+$('batch').onclick=async()=>{
+  try{
+    if($('batch').textContent.startsWith('Stop')){showBatch(await api('/api/draftstop',{}));return}
+    if(!S.ds)throw new Error('Load a dataset first.');
+    if(!S.tpl)throw new Error('Select or create a label template first.');
+    const n=S.ds.episodes.filter(e=>e.status==='none').length;
+    if(!n)throw new Error('Every episode already has labels.');
+    if(!confirm('Draft '+n+' unlabeled episode(s) with the AI? Drafts and approved episodes are left alone.'))return;
+    showBatch(await api('/api/draftall',{template:S.tpl,cam:S.cam}));
+    poll=setInterval(()=>pollBatch().catch(e=>toast(e.message,'err')),2000)}
+  catch(e){toast(e.message,'err')}};
 
 // ---- keyboard
 document.addEventListener('keydown',e=>{
