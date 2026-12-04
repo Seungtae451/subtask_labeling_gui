@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Subtask labeling GUI for local LeRobot datasets (head camera + local Qwen3-VL draft).
+"""Subtask labeling GUI for local LeRobot datasets (head camera + local vision-language model draft).
 
 Run:   python subtask_label_gui.py --dataset /path/to/lerobot_dataset
-Needs: pyarrow (LeRobot v3 episode table), av (frame sampling). For the AI draft also torch + transformers.
+Needs: pyarrow (LeRobot v3 episode table), av (frame sampling). For the AI draft also torch + transformers
+(+ gptqmodel/optimum for a GPTQ model, or bitsandbytes with --load-4bit).
 Fully offline: serves on 127.0.0.1 only, never calls the network, loads the model from a local folder only.
 """
 import os
@@ -23,11 +24,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_MODEL = HERE / "models" / "Qwen3-VL-8B-Instruct"
+MODELS_DIR = HERE / "models"
+DEFAULT_MODEL = MODELS_DIR / "Qwen3.5-27B-GPTQ-Int4"
+GAP_TOL = 0.05  # seconds; edge-drag rounding must not count as a gap
 HIDDEN_CAMERA = re.compile(r"wrist|hand", re.I)  # only the head/body camera is shown
 LOCK = threading.RLock()
 GPU_LOCK = threading.Lock()
-APP = {"ds": None, "model": None, "port": 0}
+APP = {"ds": None, "model": None, "models": {}, "port": 0, "load_4bit": False}
 
 
 # ----------------------------------------------------------------------------- labels
@@ -46,6 +49,12 @@ def validate_segments(segments, labels, duration):
     ordered = sorted(segments, key=lambda s: s["start"])
     if any(a["end"] > b["start"] for a, b in zip(ordered, ordered[1:])):
         issues.append("Segments overlap.")
+    if ordered:
+        spans = [(0.0, ordered[0]["start"])] + [(a["end"], b["start"]) for a, b in zip(ordered, ordered[1:])] \
+            + [(ordered[-1]["end"], duration)]
+        holes = [f"{a:.2f}-{b:.2f}s" for a, b in spans if b - a > GAP_TOL]
+        if holes:
+            issues.append("Gaps - every moment must belong to a subtask: " + ", ".join(holes))
     order = [labels.index(s["label"]) for s in ordered if s["label"] in labels]
     if any(a > b for a, b in zip(order, order[1:])):
         issues.append("Labels are out of template order.")
@@ -84,7 +93,18 @@ def parse_draft(text, labels, duration):
         start, end = max(0.0, start), min(duration, end)
         if 1 <= step <= len(labels) and math.isfinite(start) and math.isfinite(end) and start < end:
             out.append({"label": labels[step - 1], "start": round(start, 2), "end": round(end, 2)})
-    return out
+    return fill_gaps(out, duration)
+
+
+def fill_gaps(segs, duration):
+    """Make the segments tile 0..duration: first starts at 0, last ends at duration, neighbours meet at the
+    midpoint of their gap/overlap. A step the model skipped is not invented; it stays missing for the human."""
+    segs = sorted(segs, key=lambda s: s["start"])
+    if segs:
+        segs[0]["start"], segs[-1]["end"] = 0.0, round(duration, 2)
+        for a, b in zip(segs, segs[1:]):
+            a["end"] = b["start"] = round((a["end"] + b["start"]) / 2, 2)
+    return [s for s in segs if s["start"] < s["end"]]
 
 
 # ----------------------------------------------------------------------------- dataset
@@ -226,19 +246,39 @@ def sample_frames(path, offset, duration, count=24, side=448):
 class Drafter:
     def __init__(self, model_dir):
         self.dir = Path(model_dir).expanduser().resolve()
+        self.name = self.dir.name
         self.model = self.processor = None
 
     def ready(self):
         return (self.dir / "config.json").is_file()
+
+    def unload(self):
+        with GPU_LOCK:
+            self.model = self.processor = None
+            import gc
+            gc.collect()
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except ImportError:
+                pass
 
     def _load(self):
         if not self.ready():
             raise ValueError(f"Model folder not found: {self.dir}")
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor
+        cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+        args = {"local_files_only": True, "device_map": "auto", "dtype": torch.bfloat16}
+        if "quantization_config" in cfg:  # already 4-bit (GPTQ/AWQ): keep the stored format
+            args["dtype"] = "auto"
+        elif APP["load_4bit"]:  # full-precision weights quantized on the fly (needs bitsandbytes)
+            from transformers import BitsAndBytesConfig
+            args["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16)
         self.processor = AutoProcessor.from_pretrained(self.dir, local_files_only=True)
-        self.model = AutoModelForImageTextToText.from_pretrained(
-            self.dir, local_files_only=True, torch_dtype=torch.bfloat16, device_map="auto")
+        self.model = AutoModelForImageTextToText.from_pretrained(self.dir, **args)
 
     def draft(self, path, offset, duration, labels):
         frames = sample_frames(path, offset, duration)
@@ -247,9 +287,13 @@ class Drafter:
             f"You are annotating one robot demonstration filmed by its head camera. It lasts {duration:.1f} seconds. "
             "The frames below are in time order, each preceded by its timestamp in seconds.\n"
             f"Subtask steps, in the expected order:\n{steps}\n"
-            "For every step that is clearly visible, give when it starts and ends in seconds from the episode start. "
-            "Leave out any step you cannot verify. Do not invent steps, do not fill idle time, and do not overlap steps.\n"
-            'Answer with JSON only: {"segments":[{"step":1,"start":0.0,"end":1.0}]}'
+            "Split the WHOLE episode into these steps. Rules:\n"
+            f"- The segments must cover the episode completely with no gaps: the first starts at 0.0, the last ends at {duration:.1f}, "
+            "and each segment starts exactly where the previous one ends.\n"
+            "- Idle, waiting or transition time belongs to the step in progress or the next step; never leave time unlabeled.\n"
+            "- Use each step exactly once, in the order above, with no overlap.\n"
+            "- Place each boundary where the visible action changes.\n"
+            'Answer with JSON only: {"segments":[{"step":1,"start":0.0,"end":4.2},{"step":2,"start":4.2,"end":9.0}]}'
         )
         content = [{"type": "text", "text": prompt}]
         for t, image in frames:
@@ -259,10 +303,18 @@ class Drafter:
                 self._load()
             inputs = self.processor.apply_chat_template(
                 [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
-                return_dict=True, return_tensors="pt").to(self.model.device)
+                return_dict=True, return_tensors="pt", enable_thinking=False).to(self.model.device)
             out = self.model.generate(**inputs, max_new_tokens=1024, do_sample=False)
             text = self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
         return parse_draft(text, labels, duration)
+
+
+def find_models(extra=None):
+    """name -> folder for every model under ./models (plus the --model folder)."""
+    found = {p.name: p for p in sorted(MODELS_DIR.iterdir()) if (p / "config.json").is_file()} if MODELS_DIR.is_dir() else {}
+    if extra:
+        found[Path(extra).name] = Path(extra)
+    return found
 
 
 # ----------------------------------------------------------------------------- http
@@ -302,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/state":
                 ds, model = APP["ds"], APP["model"]
                 self.reply({"dataset": ds.summary() if ds else None, "port": APP["port"],
-                            "model": {"ready": model.ready(), "path": str(model.dir)}})
+                            "model": {"ready": model.ready(), "path": str(model.dir), "name": model.name},
+                            "models": list(APP["models"])})
             elif url.path == "/api/episode":
                 ds, ep = APP["ds"], int(query["ep"])
                 cams = {}
@@ -327,6 +380,13 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/load":
                     APP["ds"] = Dataset(req["path"])
                     return self.reply(APP["ds"].summary())
+                if path == "/api/model":
+                    if req["name"] not in APP["models"]:
+                        raise ValueError("Unknown model.")
+                    if APP["model"].name != req["name"]:
+                        APP["model"].unload()
+                        APP["model"] = Drafter(APP["models"][req["name"]])
+                    return self.reply({"ready": APP["model"].ready(), "name": APP["model"].name})
                 ds = APP["ds"]
                 if ds is None:
                     raise ValueError("Load a dataset first.")
@@ -399,21 +459,27 @@ def selftest():
     assert validate_segments([seg("reach", 0, 5), seg("grasp", 5, 6), seg("place", 6, 7)], labels, 3)[-1].startswith("Each")
     got = parse_draft('```json\n{"segments":[{"step":1,"start":0,"end":2},{"step":9,"start":0,"end":1},'
                       '{"step":2,"start":2.5,"end":99}]}\n```', labels, 10)
-    assert got == [seg("reach", 0.0, 2.0), seg("grasp", 2.5, 10.0)], got
+    assert got == [seg("reach", 0.0, 2.25), seg("grasp", 2.25, 10.0)], got
+    assert any("Gaps" in i for i in validate_segments([seg("reach", 0, 1), seg("grasp", 2, 3), seg("place", 3, 3.5)], labels, 4))
+    assert not any("Gaps" in i for i in validate_segments([seg("reach", 0, 1), seg("grasp", 1, 2), seg("place", 2, 3)], labels, 3))
     print("selftest ok")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", help="LeRobot dataset folder (can also be entered in the page)")
-    parser.add_argument("--model", default=str(DEFAULT_MODEL), help="local Qwen3-VL folder (default: ./models/Qwen3-VL-8B-Instruct)")
+    parser.add_argument("--model", help="local model folder to start with (default: ./models/Qwen3.5-27B-GPTQ-Int4, else the first folder in ./models)")
+    parser.add_argument("--load-4bit", action="store_true", help="quantize full-precision models to 4-bit on load (needs bitsandbytes)")
     parser.add_argument("--port", type=int, default=7861)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
     if args.selftest:
         return selftest()
-    APP["model"] = Drafter(args.model)
+    APP["load_4bit"] = args.load_4bit
+    APP["models"] = find_models(args.model)
+    start = Path(args.model).name if args.model else DEFAULT_MODEL.name if DEFAULT_MODEL.name in APP["models"] else next(iter(APP["models"]), None)
+    APP["model"] = Drafter(APP["models"][start] if start else DEFAULT_MODEL)
     if args.dataset:
         APP["ds"] = Dataset(args.dataset)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
@@ -453,6 +519,7 @@ header{display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px
 header h1{font-size:15px;margin:0 6px 0 0;letter-spacing:.2px}
 header h1 b{color:var(--acc)}
 #path{flex:1;max-width:560px}
+#modelsel{background:var(--panel2,#1b1f27);color:inherit;border:1px solid var(--line);border-radius:6px;padding:3px 6px;font-size:12px;max-width:240px}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid var(--line);border-radius:99px;color:var(--mute);font-size:12px;white-space:nowrap}
 .pill i{width:7px;height:7px;border-radius:50%;background:var(--mute)}
 .pill.ok i{background:var(--ok)}.pill.warn i{background:var(--warn)}
@@ -520,7 +587,8 @@ textarea{resize:vertical;min-height:70px}
  <input id="path" placeholder="Local LeRobot dataset folder, e.g. /data/rby1_pick_place" spellcheck="false">
  <button id="load" class="primary">Load</button>
  <span class="pill ok" id="offline"><i></i>Offline · local only</span>
- <span class="pill" id="modelpill"><i></i>Qwen3-VL</span>
+ <select id="modelsel" title="AI model"></select>
+ <span class="pill" id="modelpill"><i></i>Model</span>
  <div id="toast"></div>
 </header>
 <main>
@@ -591,7 +659,10 @@ const fmt=x=>x.toFixed(2);
 async function boot(){
   const st=await api('/api/state');
   const m=$('modelpill');m.className='pill '+(st.model.ready?'ok':'warn');
-  m.title=st.model.path;m.lastChild.textContent=st.model.ready?' Qwen3-VL ready':' Qwen3-VL folder missing';
+  m.title=st.model.path;m.lastChild.textContent=st.model.ready?' ready':' folder missing';
+  const sel=$('modelsel');sel.replaceChildren(...st.models.map(n=>el('option',{value:n,textContent:n})));
+  if(!st.models.includes(st.model.name))sel.append(el('option',{value:'',textContent:'(no model found)'}));
+  sel.value=st.model.name;
   S.model=st.model;$('path').value=localStorage.lastPath||'';
   $('offline').lastChild.textContent=' Offline · 127.0.0.1:'+st.port;
   if(st.dataset)adopt(st.dataset)
@@ -740,11 +811,14 @@ async function save(approve){
     setDirty(false);showIssues(approve?[]:null);renderEpisodes();toast(approve?'Episode accepted':'Draft saved','good');
     if(approve){const next=S.ds.episodes.find(x=>x.i>S.ep&&x.status!=='approved');if(next&&confirm('Open next episode needing review ('+next.i+')?'))openEpisode(next.i,true)}}
   catch(e){if(e.data&&e.data.issues)showIssues(e.data.issues);toast(e.data&&e.data.issues?'Fix the listed problems to accept.':e.message,'err')}}
+$('modelsel').onchange=async e=>{try{const r=await api('/api/model',{name:e.target.value});
+  const m=$('modelpill');m.className='pill '+(r.ready?'ok':'warn');m.lastChild.textContent=r.ready?' ready':' folder missing';
+  toast('Model: '+r.name+' (loads on the first AI draft)','good')}catch(x){toast(x.message,'err')}};
 $('save').onclick=()=>save(false);$('accept').onclick=()=>save(true);
 $('draft').onclick=async()=>{
   if(!ready())return;
   if(S.segs.length&&!confirm('Replace the current subtasks with an AI draft?'))return;
-  const b=$('draft'),old=b.textContent;b.disabled=true;b.replaceChildren(el('span',{className:'spin'}),'Qwen3-VL is reading frames…');
+  const b=$('draft'),old=b.textContent;b.disabled=true;b.replaceChildren(el('span',{className:'spin'}),'AI is reading frames…');
   toast('Running locally on GPU — the first run loads the model and can take a while.');
   try{const r=await api('/api/draft',payload());S.segs=r.segments;S.sel=-1;setDirty(true);renderSegs();renderTimeline();showIssues(r.issues);
     toast(r.segments.length?'Draft ready — check the boundaries, then Accept.':'The model found no verifiable steps.','good')}
