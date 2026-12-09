@@ -37,9 +37,9 @@ LeRobot 데이터셋의 **헤드(바디) 카메라 영상**을 보면서 에피�
 | 지원 데이터 | LeRobot **v2.1** (에피소드마다 mp4 하나), **v3** (mp4 하나에 여러 에피소드) |
 | 표시 카메라 | 헤드/바디 카메라만. 이름에 `wrist`, `hand` 가 들어간 카메라는 숨김 |
 | AI 초안 | `./models/` 아래의 로컬 VL 모델, GPU 1장 (RTX 4090 24 GB 기준) |
-| 결과 파일 | `<데이터셋>/meta/subtask_annotations.json` |
+| 결과 | 승인된 라벨: **LeRobot 공식 형식** (`data/*.parquet` 의 `language_persistent` 컬럼)<br>작업 중 초안·템플릿: `<데이터셋>/meta/subtask_annotations.json` |
 | 네트워크 | 완전 오프라인. 127.0.0.1 에서만 열리고, 외부로 요청을 보내지 않음 |
-| 원본 보호 | LeRobot 원본 파일(parquet, mp4, info.json)은 절대 수정하지 않음 |
+| 원본 보호 | mp4 는 건드리지 않음. Accept 때만 `data/*.parquet` 와 `meta/info.json` 을 고치며, 처음 고치기 전에 원본을 `<데이터셋>/.subtask_label_backup/` 에 복사 |
 
 핵심 규칙 세 가지만 기억하면 됩니다.
 
@@ -133,6 +133,7 @@ Subtask label GUI: http://127.0.0.1:7861/  (offline, loopback only)  model: .../
 | `--load-4bit` | bf16 모델을 4-bit 로 양자화해서 올림 (`bitsandbytes` 필요). 이미 GPTQ/AWQ 인 모델에는 영향 없음 |
 | `--port <번호>` | 포트 변경 (기본 7861). `--port 0` 은 빈 포트를 자동 선택 |
 | `--no-browser` | 브라우저 자동 열기 끄기 |
+| `--export` | 승인된 에피소드 전부를 LeRobot 공식 형식으로 데이터셋에 쓰고 종료 (`--dataset` 필요, 화면 없음). 11.2 참고 |
 | `--selftest` | 내부 검사만 실행하고 종료 |
 
 종료는 터미널에서 `Ctrl+C` 입니다.
@@ -229,10 +230,12 @@ ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>
 |---|---|---|
 | 회색 | none | 아직 라벨 없음 |
 | 주황 | draft | 초안 저장됨 (AI 초안 또는 Save draft), 아직 승인 전 |
-| 초록 | approved | 검사 통과 후 승인됨 |
+| 초록 | approved | 검사 통과 후 승인됨, LeRobot 데이터셋에 기록됨 |
 
 필터: **All** (전체), **Needs review** (승인 안 된 것 전부), **Approved** (승인된 것).
 각 행에는 에피소드 번호, 작업 설명(task), 길이(초)가 나옵니다.
+
+**Sync approved → LeRobot dataset** 버튼은 승인된 에피소드 전부를 데이터셋에 다시 씁니다. 보통은 Accept 할 때마다 자동으로 기록되므로 필요 없고, 11.2 의 경우에만 씁니다.
 
 ### 5.3 영상과 타임라인 (가운데)
 
@@ -395,10 +398,11 @@ AI 는 프레임 24장만 보므로 경계가 1~2초 정도 틀리는 경우가 
 |---|---|---|---|
 | **Check labels** | 실행 | 저장 안 함 | 변화 없음 |
 | **Save draft** (`Ctrl+S`) | 하지 않음 | 문제가 있어도 저장 | draft (주황) |
-| **Accept episode** | 실행 | 문제가 없을 때만 저장 | approved (초록) |
+| **Accept episode** | 실행 | 문제가 없을 때만 저장 + **LeRobot 데이터셋에 기록** | approved (초록) |
 
 - 작업 중간에 자리를 비울 때는 **Save draft** 로 저장하세요.
-- 승인된 에피소드를 다시 고쳐서 **Save draft** 하면 상태가 draft 로 돌아갑니다. 다시 Accept 해야 합니다.
+- 승인된 에피소드를 다시 고쳐서 **Save draft** 하면 상태가 draft 로 돌아가고, 데이터셋(parquet)에서도 그 에피소드의 서브태스크가 지워집니다. 다시 Accept 해야 합니다.
+- Accept 하면 화면 위 알림에 `LeRobot dataset updated (data/chunk-000/file-000.parquet)` 처럼 고친 파일이 표시됩니다.
 - Accept 에 성공하면 다음 미승인 에피소드를 열지 물어봅니다.
 - 저장 안 된 변경이 있을 때 다른 에피소드를 열거나 창을 닫으면 확인 창이 뜹니다.
 
@@ -414,12 +418,67 @@ AI 는 프레임 24장만 보므로 경계가 1~2초 정도 틀리는 경우가 
 | `Gaps - every moment must belong to a subtask: …` | 표시된 시간대가 비어 있음 (0.05초 초과) | 해당 경계를 드래그하거나 `S`/`E` 로 맞춤 |
 | `Labels are out of template order.` | 템플릿 순서와 다름 | 라벨 드롭다운을 순서에 맞게 변경 |
 | `Select or create a label template first.` | 템플릿이 선택되지 않음 | 6장 참고 |
+| `Subtask 'X' is shorter than one frame.` | X 구간이 한 프레임보다 짧아 프레임에 맞추면 사라짐 | X 를 한 프레임 이상으로 늘림 |
 
 ---
 
 ## 11. 저장 파일 형식
 
-결과는 `<데이터셋>/meta/subtask_annotations.json` 하나에 모두 저장됩니다. 저장은 임시 파일에 쓴 뒤 바꿔치기하는 방식이라, 저장 도중 꺼져도 파일이 깨지지 않습니다.
+라벨은 두 곳에 저장됩니다.
+
+| 위치 | 언제 | 내용 |
+|---|---|---|
+| `data/*.parquet` 의 `language_persistent` 컬럼 (**LeRobot 공식 형식**) | **Accept** 할 때 | 승인된 에피소드의 서브태스크만 |
+| `meta/subtask_annotations.json` (작업 파일) | 모든 저장 | 템플릿, 초안, 승인 여부, AI/사람 구분 |
+
+공식 형식에는 "초안"이나 "승인" 개념이 없기 때문에, 작업 중인 상태는 JSON 에 두고 승인된 결과만 데이터셋에 씁니다. 학습에는 데이터셋(parquet)을 쓰면 됩니다.
+
+### 11.1 LeRobot 공식 형식 (`language_persistent`)
+
+`lerobot` 0.5 이후의 공식 주석 도구 `lerobot-annotate` 가 쓰는 것과 같은 구조입니다 (`lerobot/datasets/language.py`).
+
+- `data/chunk-*/file-*.parquet` 에 `language_persistent` 와 `language_events` 컬럼이 추가됩니다.
+- 에피소드의 **모든 프레임**에 그 에피소드의 서브태스크 목록 전체가 들어갑니다.
+- 서브태스크 하나는 다음 한 줄입니다. `timestamp` 는 그 구간의 **시작 시각을 가장 가까운 실제 프레임 시각에 맞춘 값**입니다.
+
+```json
+{"role": "assistant", "content": "grasp", "style": "subtask", "timestamp": 2.4, "camera": null, "tool_calls": null}
+```
+
+- 한 서브태스크는 자기 `timestamp` 부터 다음 서브태스크의 `timestamp` 직전까지 이어집니다. 끝 시각을 따로 저장하지 않으므로 **형식 자체가 빈틈이 없습니다** (마지막 서브태스크는 에피소드 끝까지).
+- `meta/info.json` 의 `features` 에 `language_persistent`, `language_events` (`"dtype": "language"`) 가 추가됩니다.
+- `lerobot-annotate` 가 이미 쓴 다른 행(`plan`, `memory` 등)과, 이 도구에서 라벨을 단 적 없는 에피소드의 서브태스크는 그대로 둡니다.
+
+LeRobot 에서 읽기:
+
+```python
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.language_render import active_at
+
+ds = LeRobotDataset("local/rby1_pick_place", root="/data/rby1_pick_place")
+item = ds[123]
+row = active_at(float(item["timestamp"]), persistent=item["language_persistent"], style="subtask")
+print(row["content"] if row else None)   # 이 프레임의 서브태스크, 예: "grasp"
+```
+
+안전장치:
+
+- 파일은 임시 파일에 다 쓴 뒤 바꿔치기합니다. 쓰는 도중 꺼져도 원래 파일이 깨지지 않습니다.
+- 각 파일을 **처음** 고치기 직전에 원본을 `<데이터셋>/.subtask_label_backup/` (같은 하위 경로)에 복사합니다. 이후에는 덮어쓰지 않으므로 이 폴더에는 항상 도구를 쓰기 전 원본이 남습니다. 되돌리려면 이 폴더의 파일을 원래 위치로 복사하면 됩니다.
+- 데이터 파일이 크면(v3 는 파일당 최대 수백 MB) Accept 한 번에 몇 초 걸릴 수 있습니다.
+
+### 11.2 예전에 승인한 에피소드를 데이터셋에 쓰기
+
+이 기능 전에 승인한 에피소드나, JSON 을 손으로 고친 경우에는 한 번 동기화하세요.
+
+- 화면 왼쪽 **Sync approved → LeRobot dataset** 버튼, 또는
+- `python subtask_label_gui.py --dataset /data/rby1_pick_place --export`
+
+승인된 에피소드는 기록되고, 이 도구에서 draft 인 에피소드는 서브태스크가 지워지며, 라벨이 없는 에피소드는 건드리지 않습니다.
+
+### 11.3 작업 파일 (`meta/subtask_annotations.json`)
+
+저장은 임시 파일에 쓴 뒤 바꿔치기하는 방식이라, 저장 도중 꺼져도 파일이 깨지지 않습니다.
 
 ```json
 {
@@ -437,7 +496,8 @@ AI 는 프레임 24장만 보므로 경계가 1~2초 정도 틀리는 경우가 
         {"label": "place",   "start": 6.03, "end": 9.5},
         {"label": "release", "start": 9.5,  "end": 11.86}
       ],
-      "approved": true
+      "approved": true,
+      "source": "human"
     }
   }
 }
@@ -449,11 +509,12 @@ AI 는 프레임 24장만 보므로 경계가 1~2초 정도 틀리는 경우가 
 | `episodes` | 키는 **문자열** 에피소드 번호 (`"0"`, `"1"`, …) |
 | `template` / `labels` | 저장 당시 사용한 템플릿과 그 라벨 목록 사본 |
 | `segments` | `label`, `start`, `end`. 시간은 **에피소드 시작 기준 초** (소수점 3자리까지) |
-| `approved` | `true` = 승인(검사 통과), `false` = 초안 |
+| `approved` | `true` = 승인(검사 통과, 데이터셋에 기록됨), `false` = 초안 |
+| `source` | `ai` = 손대지 않은 AI 초안, `human` = 사람이 저장함 |
 
 활용 팁:
 
-- 학습 데이터로 쓸 때는 `approved: true` 인 에피소드만 사용하세요.
+- 학습에는 11.1 의 공식 형식을 쓰는 것을 권장합니다. JSON 을 직접 쓸 때는 `approved: true` 인 에피소드만 사용하세요.
 - 프레임 번호로 바꾸려면 `frame = round(start * fps)` 를 씁니다 (`fps` 는 `meta/info.json`).
 - v3 데이터셋도 시간은 mp4 파일 기준이 아니라 **에피소드 기준**입니다.
 
@@ -463,11 +524,11 @@ ann = json.load(open("/data/rby1_pick_place/meta/subtask_annotations.json"))
 approved = {int(k): v["segments"] for k, v in ann["episodes"].items() if v["approved"]}
 ```
 
-### 11.1 여러 명이 함께 작업할 때
+### 11.4 여러 명이 함께 작업할 때
 
 - 이 파일은 데이터셋마다 하나이고, 도구는 동시 편집을 고려하지 않습니다. **같은 데이터셋을 동시에 두 명이 열지 마세요.** 나중에 저장한 쪽이 앞사람의 작업을 덮어쓸 수 있습니다.
 - 나눠서 작업하려면 데이터셋 사본을 따로 쓰거나, 시간대를 나누어 한 명씩 작업하세요.
-- 작업 전후로 이 파일을 백업해 두는 것을 권장합니다.
+- 작업 전후로 이 파일과 `data/` 를 백업해 두는 것을 권장합니다.
 
 ---
 
@@ -479,7 +540,7 @@ approved = {int(k): v["segments"] for k, v in ann["episodes"].items() if v["appr
    - 0.5x~1x 로 한 번 재생하며 경계를 확인합니다.
    - 틀린 경계는 해당 프레임으로 이동한 뒤 `S`/`E` 또는 드래그로 고칩니다.
    - 빠진 단계는 `K` 로 나누어 추가합니다.
-4. **승인** : **Accept episode**. 검사를 통과하면 초록이 되고 다음 에피소드로 넘어갑니다.
+4. **승인** : **Accept episode**. 검사를 통과하면 초록이 되고, LeRobot 데이터셋에 기록되며, 다음 에피소드로 넘어갑니다.
 5. **확인** : **Approved** 필터 개수가 전체 개수와 같아지면 완료입니다.
 
 판단 기준(팀 공통):
@@ -570,14 +631,15 @@ python subtask_label_gui.py --dataset /data/rby1_pick_place --port 7862
 |---|---|
 | `Fix the listed problems to accept.` | 검사 실패. 10.2 표대로 고친 뒤 다시 Accept |
 | `Give the template a name and distinct, non-empty labels.` | 템플릿 이름 누락, 빈 줄만 있음, 또는 중복 라벨 |
-| `PermissionError …` | 데이터셋 `meta/` 폴더에 쓰기 권한이 없음. 권한을 주거나 쓰기 가능한 사본을 사용 |
+| `PermissionError …` | 데이터셋 `meta/` 또는 `data/` 폴더에 쓰기 권한이 없음. 권한을 주거나 쓰기 가능한 사본을 사용 |
+| `Data file for episode N not found` | `info.json` 의 `data_path` 와 실제 `data/` 위치가 다름. `data/` 가 모두 복사되었는지 확인 |
 
 ---
 
 ## 15. 자주 묻는 질문
 
 **Q. 원본 데이터셋이 바뀌나요?**
-아니요. `meta/subtask_annotations.json` 하나만 새로 만들거나 고칩니다.
+영상은 바뀌지 않습니다. **Accept** 하면 `data/*.parquet` 에 `language_persistent` 컬럼이 추가되고 `meta/info.json` 에 그 컬럼이 등록됩니다 (LeRobot 공식 형식). 기존 컬럼과 값은 그대로이고, 원본은 처음 고칠 때 `.subtask_label_backup/` 에 복사됩니다. Save draft 만 할 때는 `meta/subtask_annotations.json` 만 바뀝니다.
 
 **Q. 인터넷이 필요한가요?**
 아니요. 설치와 모델 다운로드 때만 필요하고, 실행 중에는 외부와 통신하지 않습니다.

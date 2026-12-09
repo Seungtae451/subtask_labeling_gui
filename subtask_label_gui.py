@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import re
+import shutil
 import tempfile
 import threading
 import webbrowser
@@ -110,15 +111,113 @@ def fill_gaps(segs, duration):
 
 # ----------------------------------------------------------------------------- dataset
 
-def write_json_atomic(path, data):
+def write_json_atomic(path, data, indent=2):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False, encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)
+        json.dump(data, f, indent=indent, ensure_ascii=False, allow_nan=False)
         f.write("\n")
         f.flush()
         os.fsync(f.fileno())
         tmp = Path(f.name)
     tmp.replace(path)
+
+# ----------------------------------------------------------------------------- official LeRobot format
+# Same layout `lerobot-annotate` (lerobot >= 0.5, datasets/language.py) writes: a `language_persistent` column in
+# data/*.parquet. Every frame of an episode carries the episode's full list of persistent rows; a subtask row is
+# {"role": "assistant", "content": <label>, "style": "subtask", "timestamp": <start, snapped to a frame>,
+#  "camera": None, "tool_calls": None}, active from its timestamp until the next subtask row (so no gaps by design).
+
+LANG_PERSISTENT, LANG_EVENTS = "language_persistent", "language_events"
+LANG_FEATURE = {"dtype": "language", "shape": [1], "names": None}
+BACKUP_DIR = ".subtask_label_backup"  # first-touch copies of every file this tool rewrites, under the dataset root
+
+
+def lang_row_type(with_timestamp):
+    fields = [("role", "string"), ("content", "string"), ("style", "string")] + \
+        ([("timestamp", "float32")] if with_timestamp else []) + [("camera", "string")]
+    import pyarrow as pa
+    return pa.struct([pa.field(n, getattr(pa, t)(), nullable=(n != "role" and n != "timestamp")) for n, t in fields]
+                     + [pa.field("tool_calls", pa.list_(pa.string()), nullable=True)])
+
+
+def snap(t, frame_ts):
+    return min(frame_ts, key=lambda f: abs(f - t))
+
+
+def subtask_rows(segments, frame_ts):
+    """Persistent rows for one episode's segments, starts snapped to that episode's exact frame timestamps."""
+    rows, last = [], None
+    for seg in sorted(segments, key=lambda s: s["start"]):
+        ts = snap(seg["start"], frame_ts)
+        if last is not None and ts <= last:
+            raise ValueError(f"Subtask '{seg['label']}' is shorter than one frame.")
+        rows.append({"role": "assistant", "content": seg["label"], "style": "subtask", "timestamp": float(ts),
+                     "camera": None, "tool_calls": None})
+        last = ts
+    return rows
+
+
+def backup_once(root, path):
+    dest = root / BACKUP_DIR / path.relative_to(root)
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.tmp")
+        shutil.copy2(path, tmp)
+        tmp.replace(dest)
+
+
+def rewrite_parquet(path, table):
+    """Atomic: write a sibling temp file (one row group per episode, like LeRobot), fsync, then rename over."""
+    import pyarrow.parquet as pq
+    eps = table.column("episode_index").to_pylist()
+    tmp = path.with_name(f".{path.name}.tmp")
+    writer = pq.ParquetWriter(str(tmp), table.schema, compression="snappy", use_dictionary=True)
+    try:
+        start = 0
+        for i in range(1, len(eps) + 1):
+            if i == len(eps) or eps[i] != eps[start]:
+                writer.write_table(table.slice(start, i - start), row_group_size=i - start)
+                start = i
+    finally:
+        writer.close()
+    with open(tmp, "rb") as f:
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def write_language_file(root, path, updates):
+    """Replace the subtask rows of the episodes in `updates` ({episode: [rows] (empty = clear)}) inside one data
+    parquet. Other persistent styles (plan/memory/... from lerobot-annotate) and other episodes are kept as they are.
+    Returns False when nothing had to change (no subtask column yet and nothing to add)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    table = pq.read_table(path)
+    names = table.column_names
+    if LANG_PERSISTENT not in names and not any(updates.values()):
+        return False
+    eps = table.column("episode_index").to_pylist()
+    old_p = table.column(LANG_PERSISTENT).to_pylist() if LANG_PERSISTENT in names else [[] for _ in eps]
+    keys = [f.name for f in lang_row_type(True)]
+    new_p = []
+    for ep, rows in zip(eps, old_p):
+        rows = [{k: r.get(k) for k in keys} for r in rows or []]
+        if ep in updates:
+            rows = [r for r in rows if r["style"] != "subtask"] + [dict(r) for r in updates[ep]]
+            rows.sort(key=lambda r: (float(r["timestamp"]), r["style"] or "", r["role"] or ""))
+        new_p.append(rows)
+    p_type = table.schema.field(LANG_PERSISTENT).type if LANG_PERSISTENT in names else pa.list_(lang_row_type(True))
+    events = table.column(LANG_EVENTS) if LANG_EVENTS in names else \
+        pa.array([[] for _ in eps], type=pa.list_(lang_row_type(False)))
+    keep = [n for n in names if n not in (LANG_PERSISTENT, LANG_EVENTS)]
+    try:
+        persistent = pa.array(new_p, type=p_type)
+    except (pa.ArrowNotImplementedError, pa.ArrowInvalid, pa.ArrowTypeError):
+        persistent = pa.array(new_p)  # existing column typed in a way pyarrow cannot build from Python: infer, as LeRobot does
+    out = pa.Table.from_arrays([table.column(n) for n in keep] + [persistent, events],
+                               names=keep + [LANG_PERSISTENT, LANG_EVENTS])
+    backup_once(root, path)
+    rewrite_parquet(path, out)
+    return True
 
 
 class Dataset:
@@ -137,6 +236,7 @@ class Dataset:
         self.episodes = {row["episode_index"]: row for row in self._read_episodes()}
         if not self.episodes:
             raise ValueError("No episodes found in meta/.")
+        self.written = []  # dataset files the last save rewrote
         self.ann_path = self.root / "meta" / "subtask_annotations.json"
         self.ann = json.loads(self.ann_path.read_text(encoding="utf-8")) if self.ann_path.is_file() else {}
         self.ann.setdefault("templates", {})
@@ -153,7 +253,8 @@ class Dataset:
             rows = []
             for f in files:
                 names = [n for n in pq.read_schema(f).names
-                         if n in ("episode_index", "length", "tasks") or n.startswith("videos/")]
+                         if n in ("episode_index", "length", "tasks", "data/chunk_index", "data/file_index")
+                         or n.startswith("videos/")]
                 rows += pq.read_table(f, columns=names).to_pylist()
             return rows
         jsonl = self.root / "meta" / "episodes.jsonl"
@@ -175,6 +276,64 @@ class Dataset:
         chunk = ep // int(self.info.get("chunks_size", 1000))
         path = self.root / template.format(video_key=cam, episode_chunk=chunk, episode_index=ep)
         return path, 0.0, float(row["length"]) / self.fps
+
+    def data_file(self, ep):
+        """The data parquet that holds this episode's frames."""
+        row, template = self.episodes[ep], self.info.get("data_path", "")
+        if self.v3:
+            path = template.format(chunk_index=row["data/chunk_index"], file_index=row["data/file_index"])
+        else:
+            path = template.format(episode_chunk=ep // int(self.info.get("chunks_size", 1000)), episode_index=ep)
+        path = self.root / path
+        if not path.is_file():
+            raise FileNotFoundError(f"Data file for episode {ep} not found: {path}")
+        return path
+
+    def frame_times(self, ep):
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+        table = pq.read_table(self.data_file(ep), columns=["episode_index", "timestamp"])
+        ts = table.filter(pc.equal(table["episode_index"], ep))["timestamp"].to_pylist()
+        if not ts:
+            raise ValueError(f"Episode {ep} has no frames in {self.data_file(ep)}.")
+        return sorted(float(t) for t in ts)
+
+    def official_rows(self, ep):
+        """What the official column should hold for `ep`: its subtasks if approved, nothing if it is only a draft here,
+        None (leave as is) if this tool has no labels for it, e.g. rows another tool such as lerobot-annotate wrote."""
+        a = self.ann["episodes"].get(str(ep))
+        if not a:
+            return None
+        return subtask_rows(a["segments"], self.frame_times(ep)) if a.get("approved") else []
+
+    def write_official(self, eps, rows=None):
+        """Write the approved labels of `eps` into data/*.parquet (`language_persistent`, as LeRobot does).
+        Unapproved episodes get their subtask rows removed, so the dataset only ever carries accepted labels.
+        Originals are copied once to <dataset>/.subtask_label_backup/ before the first change. Returns files written."""
+        rows = rows or {}
+        by_file = {}
+        for ep in eps:
+            target = rows[ep] if ep in rows else self.official_rows(ep)
+            if target is not None:
+                by_file.setdefault(self.data_file(ep), {})[ep] = target
+        written = []
+        for path, updates in sorted(by_file.items()):
+            if any(updates.values()):
+                self.ensure_language_info()
+            if write_language_file(self.root, path, updates):
+                written.append(str(path.relative_to(self.root)))
+        return written
+
+    def ensure_language_info(self):
+        """Declare the language columns in meta/info.json, exactly as lerobot-annotate does."""
+        features = self.info.setdefault("features", {})
+        if all(features.get(k) == LANG_FEATURE for k in (LANG_PERSISTENT, LANG_EVENTS)):
+            return
+        path = self.root / "meta" / "info.json"
+        backup_once(self.root, path)
+        for k in (LANG_PERSISTENT, LANG_EVENTS):
+            features[k] = dict(LANG_FEATURE)
+        write_json_atomic(path, self.info, indent=4)
 
     def duration(self, ep):
         return self.video(ep, self.cams[0])[2]
@@ -236,13 +395,27 @@ class Dataset:
 
     def save(self, ep, template, segments, approve, source="human"):
         """source: "ai" for an untouched model draft, "human" once the person saved it (only "ai" drafts are redone)."""
+        self.written = []
         labels, segments, issues = self.review(ep, template, segments)
         if approve and issues:
             return issues
+        was_approved = self.status(ep) == "approved"
+        if approve:  # dataset first: if the official write fails, the episode is not marked approved
+            try:
+                rows = subtask_rows(segments, self.frame_times(ep))
+            except ValueError as exc:
+                return [str(exc)]
+            self.written = self.write_official([ep], {ep: rows})
         self.ann["episodes"][str(ep)] = {"template": template, "labels": labels, "segments": segments,
                                          "approved": approve, "source": source}
         write_json_atomic(self.ann_path, self.ann)
+        if not approve and was_approved:  # un-accepted: take its labels back out of the dataset
+            self.written = self.write_official([ep])
         return []
+
+    def export_all(self):
+        """Bring data/*.parquet in line with the JSON: approved episodes written, drafts cleared, others untouched."""
+        return self.write_official(sorted(self.episodes))
 
 
 # ----------------------------------------------------------------------------- AI draft (local Qwen3-VL)
@@ -527,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/template":
                     ds.save_template(req["name"], req["labels"])
                     return self.reply({"templates": ds.ann["templates"]})
+                if path == "/api/export":
+                    return self.reply({"written": ds.export_all()})
                 if path == "/api/draftstop":
                     BATCH["stop"] = True
                     return self.reply(dict(BATCH))
@@ -549,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"issues": ds.review(ep, req["template"], req["segments"])[2]})
                 if path == "/api/save":
                     issues = ds.save(ep, req["template"], req["segments"], bool(req["approve"]))
-                    return self.reply({"issues": issues, "status": ds.status(ep)}, 422 if issues else 200)
+                    return self.reply({"issues": issues, "status": ds.status(ep), "written": ds.written}, 422 if issues else 200)
                 if path == "/api/draft":
                     labels = ds.ann["templates"].get(req["template"])
                     if not labels:
@@ -625,6 +800,14 @@ def selftest():
     assert [(n, round(f, 2), k) for n, f, _, k in prior] == [("reach", 0.2, 2), ("grasp", 0.2, 2), ("place", 0.6, 2)], prior
     assert "~20%" in draft_prompt(10, labels, prior, True) and "human expert" in draft_prompt(10, labels, prior, True)
     assert "human" not in draft_prompt(10, labels)
+    rows = subtask_rows([seg("grasp", 1.234, 2.5), seg("reach", 0, 1.234), seg("place", 2.5, 3)], [i / 10 for i in range(30)])
+    assert [(r["content"], r["timestamp"], r["style"]) for r in rows] == [("reach", 0.0, "subtask"), ("grasp", 1.2, "subtask"),
+                                                                          ("place", 2.5, "subtask")], rows
+    try:
+        subtask_rows([seg("reach", 0, 0.03), seg("grasp", 0.03, 3)], [i / 10 for i in range(30)])
+        raise AssertionError("a sub-frame subtask must be rejected")
+    except ValueError:
+        pass
     print("selftest ok")
 
 
@@ -637,10 +820,20 @@ def main():
                         help="approved episodes shown to the model as worked examples per draft (0 = off; each costs ~2k tokens)")
     parser.add_argument("--port", type=int, default=7861)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--export", action="store_true",
+                        help="write every approved episode into the dataset in the official LeRobot format, then exit")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
     if args.selftest:
         return selftest()
+    if args.export:
+        if not args.dataset:
+            parser.error("--export needs --dataset")
+        ds = Dataset(args.dataset)
+        written = ds.export_all()
+        n = sum(1 for i in ds.episodes if ds.status(i) == "approved")
+        print(f"{n} approved episode(s) in language_persistent; rewrote: {', '.join(written) or 'nothing'}")
+        return None
     APP["load_4bit"] = args.load_4bit
     APP["examples"] = max(0, args.examples)
     APP["models"] = find_models(args.model)
@@ -766,7 +959,8 @@ textarea{resize:vertical;min-height:70px}
   </div>
   <div class="batch"><button id="batch">Draft all unlabeled</button>
    <label title="Unapproved drafts the AI wrote (and you have not saved by hand) are drafted again, learning from your approved episodes"><input type="checkbox" id="redo"> Also redo AI drafts using my approved episodes</label>
-   <div id="bprog"></div></div>
+   <div id="bprog"></div>
+   <button id="export" title="Write every approved episode into data/*.parquet (language_persistent column, official LeRobot format). Accept already does this per episode; use this after editing the JSON by hand." style="margin-top:8px">Sync approved → LeRobot dataset</button></div>
   <div id="eps"></div>
  </aside>
  <div id="center">
@@ -1012,12 +1206,16 @@ async function save(approve){
   if(!ready())return;
   try{const r=await api('/api/save',{...payload(),approve});
     const e=S.ds.episodes.find(x=>x.i===S.ep);e.status=r.status;e.n=S.segs.length;
-    setDirty(false);showIssues(approve?[]:null);renderEpisodes();toast(approve?'Episode accepted':'Draft saved','good');
+    setDirty(false);showIssues(approve?[]:null);renderEpisodes();
+    toast((approve?'Episode accepted':'Draft saved')+(r.written&&r.written.length?' · LeRobot dataset updated ('+r.written.join(', ')+')':''),'good');
     if(approve){const next=S.ds.episodes.find(x=>x.i>S.ep&&x.status!=='approved');if(next&&confirm('Open next episode needing review ('+next.i+')?'))openEpisode(next.i,true)}}
   catch(e){if(e.data&&e.data.issues)showIssues(e.data.issues);toast(e.data&&e.data.issues?'Fix the listed problems to accept.':e.message,'err')}}
 $('modelsel').onchange=async e=>{try{const r=await api('/api/model',{name:e.target.value});
   const m=$('modelpill');m.className='pill '+(r.ready?'ok':'warn');m.lastChild.textContent=r.ready?' ready':' folder missing';
   toast('Model: '+r.name+' (loads on the first AI draft)','good')}catch(x){toast(x.message,'err')}};
+$('export').onclick=async()=>{if(!S.ds)return toast('Load a dataset first.','err');
+  try{const r=await api('/api/export',{});toast(r.written.length?'LeRobot dataset updated: '+r.written.join(', '):'LeRobot dataset already up to date','good')}
+  catch(e){toast(e.message,'err')}};
 $('save').onclick=()=>save(false);$('accept').onclick=()=>save(true);
 $('draft').onclick=async()=>{
   if(!ready())return;
