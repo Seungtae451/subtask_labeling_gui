@@ -664,7 +664,7 @@ textarea{resize:vertical;min-height:70px}
    <button id="add" title="Add subtask at playhead (A)">＋ Add subtask</button>
   </div>
   <div id="tl"><div id="ruler"></div><div id="track"><div id="ph"></div></div>
-   <div id="hint"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> frame (<kbd>Shift</kbd> 1 s) · <kbd>A</kbd> add · <kbd>K</kbd> split at playhead · <kbd>S</kbd>/<kbd>E</kbd> set selected start/end to playhead · drag segment edges to trim (shared edges move together, <kbd>Alt</kbd> to unlink) · <kbd>Ctrl</kbd>+<kbd>S</kbd> save draft</div></div>
+   <div id="hint"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> frame (<kbd>Shift</kbd> 1 s) · <kbd>A</kbd> add · <kbd>K</kbd> split at playhead · <kbd>S</kbd>/<kbd>E</kbd> set selected start/end to playhead · drag segment edges to trim (the neighbouring subtask always follows, so no gap opens) · <kbd>Ctrl</kbd>+<kbd>S</kbd> save draft</div></div>
  </div>
  <section class="side">
   <div class="h"><span>Label template</span></div>
@@ -704,7 +704,7 @@ async function api(path,body){
   return j}
 const fmt=x=>x.toFixed(2);
 const r2=x=>Math.round(x*100)/100;
-const MIN_SEG=.05,LINK_TOL=.05+1e-9;  // LINK_TOL matches GAP_TOL on the server
+const MIN_SEG=.05;
 
 // ---- dataset / episodes
 async function boot(){
@@ -801,7 +801,7 @@ track.addEventListener('pointerdown',e=>{
   const seg=e.target.closest('.seg');
   if(seg&&e.target.classList.contains('hd')){
     const i=+seg.dataset.i,side=e.target.classList.contains('l')?'start':'end';select(i,false);
-    const nb=e.altKey?null:neighbour(i,side);  // decided once at grab time so a fast drag cannot pick up a new neighbour
+    const nb=neighbour(i,side);  // decided once at grab time so a fast drag cannot pick up a new neighbour
     drag(e,ev=>{moveEdge(i,side,at(ev),nb);setDirty(true);renderTimeline();renderSegs();seek(S.segs[i][side])})
   }else{
     if(seg)select(+seg.dataset.i,false);
@@ -817,10 +817,11 @@ function addSegment(){
   S.segs.push({label,start:Math.round(t*100)/100,end:Math.round(Math.min(dur(),t+1)*100)/100});
   S.sel=S.segs.length-1;setDirty(true);renderSegs();renderTimeline()}
 $('add').onclick=addSegment;
-// The segment whose opposite edge touches segment i's `side` edge (so the two share one boundary), or null.
+// The subtask just before (side 'start') or just after (side 'end') segment i in time, or null at the episode
+// edge. Its touching edge always follows a moved boundary, which also closes any gap or overlap already there.
 function neighbour(i,side){
-  const at=S.segs[i][side],other=side==='start'?'end':'start';
-  return S.segs.find((x,j)=>j!==i&&Math.abs(x[other]-at)<=LINK_TOL)||null}
+  const order=S.segs.map((x,j)=>j).sort((a,b)=>S.segs[a].start-S.segs[b].start||a-b),k=order.indexOf(i);
+  const j=order[side==='start'?k-1:k+1];return j===undefined?null:S.segs[j]}
 // Move one edge of segment i to t; a linked neighbour's touching edge follows, so no gap or overlap opens.
 // Both segments keep at least MIN_SEG seconds.
 function moveEdge(i,side,t,nb){
@@ -842,6 +843,11 @@ function splitSegment(){
   S.segs.splice(i+1,0,{label,start:t,end:s.end});s.end=t;
   S.sel=i+1;setDirty(true);renderSegs();renderTimeline()}
 $('split').onclick=splitSegment;
+// Delete a subtask; the one before it (or after it, for the first) grows over its time so no gap is left.
+function deleteSegment(i){
+  const s=S.segs[i],prev=neighbour(i,'start'),next=neighbour(i,'end');
+  if(prev)prev.end=Math.max(prev.end,s.end);else if(next)next.start=Math.min(next.start,s.start);
+  S.segs.splice(i,1);S.sel=-1;setDirty(true);renderSegs();renderTimeline()}
 function renderSegs(){
   const box=$('segs');box.replaceChildren();
   if(!S.segs.length)box.append(el('div',{className:'segnone',textContent:'No subtasks yet. Press “＋ Add subtask” or generate an AI draft.'}));
@@ -851,12 +857,12 @@ function renderSegs(){
     if(!labels().includes(s.label))sel.append(new Option(s.label+' (unknown)',s.label));sel.value=s.label;
     sel.onchange=()=>{s.label=sel.value;setDirty(true);renderSegs();renderTimeline()};
     const num=k=>{const n=el('input',{type:'number',step:'0.01',min:'0',value:fmt(s[k]),title:k});
-      n.onchange=()=>{s[k]=Math.round((parseFloat(n.value)||0)*100)/100;setDirty(true);renderTimeline()};return n};
+      n.onchange=()=>{moveEdge(i,k,parseFloat(n.value)||0,neighbour(i,k));setDirty(true);renderSegs();renderTimeline()};return n};
     const btn=(txt,tip,fn)=>{const b=el('button',{className:'ghost',textContent:txt,title:tip});b.onclick=e=>{e.stopPropagation();fn()};return b};
     const setTo=k=>()=>setEdge(i,k);
     row.append(sel,num('start'),num('end'),el('div',{className:'acts'},[
       btn('⇤','Start = playhead (S)',setTo('start')),btn('⇥','End = playhead (E)',setTo('end')),
-      btn('✕','Delete',()=>{S.segs.splice(i,1);S.sel=-1;setDirty(true);renderSegs();renderTimeline()})]));
+      btn('✕','Delete',()=>deleteSegment(i))]));
     row.onclick=e=>{if(!['INPUT','SELECT','OPTION'].includes(e.target.tagName))select(i)};box.append(row)})}
 function showIssues(list){
   const b=$('issues');if(list===null){b.style.display='none';return}
