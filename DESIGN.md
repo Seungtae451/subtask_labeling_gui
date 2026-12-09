@@ -10,8 +10,9 @@ AI-drafted segments from an open-source vision model on one RTX 4090 (24 GB). Fu
 
 ## Non-goals / anti-goals
 - No network access of any kind (no HF Hub, AWS, GCP, no downloads at runtime). Failing safe beats convenience.
-- No wrist camera in the UI. No dataset export / parquet rewriting (v1). No multi-user, no auth.
-- Never modify LeRobot's own files; labels go to a separate JSON.
+- No wrist camera in the UI. No multi-user, no auth.
+- Never touch videos. Dataset files (data/*.parquet, meta/info.json) change only on Accept/Sync, atomically,
+  with a first-touch backup in `<dataset>/.subtask_label_backup/`.
 
 ## Layout
 ```
@@ -32,7 +33,16 @@ Gui/
   Risk: browser cannot decode AV1 -> fall back to a cached H.264 transcode via PyAV (only if needed).
 - **Labels**: user-defined ordered template; segments `{label,start,end}` in episode seconds. Checks reuse the earlier
   rules: missing / unknown / repeated label, 0<=start<end<=duration, no overlap, template order. Gaps allowed.
-  Saved to `<dataset>/meta/subtask_annotations.json` atomically (temp file + replace), with an approved flag per episode.
+  Working store: `<dataset>/meta/subtask_annotations.json` atomically (temp file + replace), with an approved flag per
+  episode (drafts, AI/human source, templates have no home in the official format).
+- **Official output** (user asked for the official LeRobot format): on Accept, the episode's subtasks go into the
+  `language_persistent` column of data/*.parquet exactly as `lerobot-annotate` writes it (lerobot 0.7.0,
+  `datasets/language.py`, `annotations/steerable_pipeline/writer.py`): one row per subtask
+  `{role: assistant, content: label, style: subtask, timestamp: start snapped to a frame, camera: null, tool_calls: null}`,
+  the episode's full list repeated on every frame, `language_events` added empty, both declared in info.json features
+  as dtype `language`. Start-only rows mean the format itself has no gaps. Un-accepting clears the episode's subtask
+  rows; rows from other tools (plan/memory, episodes this tool never labelled) are kept. The older
+  `subtask_index` + `meta/subtasks.parquet` form is dropped by lerobot's own writer, so it is not written.
 - **AI draft**: sample <=24 frames of the head camera with timestamps, send to the local VLM, ask for JSON
   `{"segments":[{"step":1,"start":..,"end":..}]}`, validate, show for human review. Model loaded lazily on first click.
 - **Model pick**: Qwen2.5-VL-7B-Instruct (bf16, ~16 GB) or Qwen3-VL-8B via `transformers`. PaliGemma is not
