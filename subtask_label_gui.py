@@ -660,10 +660,11 @@ textarea{resize:vertical;min-height:70px}
    <button id="bk" title="Back 1 frame (←)">◀︎ ‹</button><button id="fw" title="Forward 1 frame (→)">› ▶︎</button>
    <select id="rate" title="Speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option><option>4</option></select>
    <span style="flex:1"></span>
+   <button id="split" title="Split the subtask under the playhead (K)">✂ Split</button>
    <button id="add" title="Add subtask at playhead (A)">＋ Add subtask</button>
   </div>
   <div id="tl"><div id="ruler"></div><div id="track"><div id="ph"></div></div>
-   <div id="hint"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> frame (<kbd>Shift</kbd> 1 s) · <kbd>A</kbd> add · <kbd>S</kbd>/<kbd>E</kbd> set selected start/end to playhead · drag segment edges to trim · <kbd>Ctrl</kbd>+<kbd>S</kbd> save draft</div></div>
+   <div id="hint"><kbd>Space</kbd> play · <kbd>←</kbd><kbd>→</kbd> frame (<kbd>Shift</kbd> 1 s) · <kbd>A</kbd> add · <kbd>K</kbd> split at playhead · <kbd>S</kbd>/<kbd>E</kbd> set selected start/end to playhead · drag segment edges to trim (shared edges move together, <kbd>Alt</kbd> to unlink) · <kbd>Ctrl</kbd>+<kbd>S</kbd> save draft</div></div>
  </div>
  <section class="side">
   <div class="h"><span>Label template</span></div>
@@ -702,6 +703,8 @@ async function api(path,body){
   if(!r.ok){const e=new Error(j.error||'Request failed');e.data=j;throw e}
   return j}
 const fmt=x=>x.toFixed(2);
+const r2=x=>Math.round(x*100)/100;
+const MIN_SEG=.05,LINK_TOL=.05+1e-9;  // LINK_TOL matches GAP_TOL on the server
 
 // ---- dataset / episodes
 async function boot(){
@@ -797,10 +800,9 @@ track.addEventListener('pointerdown',e=>{
   const at=ev=>clamp((ev.clientX-rect.left)/rect.width*d,0,d);
   const seg=e.target.closest('.seg');
   if(seg&&e.target.classList.contains('hd')){
-    const s=S.segs[+seg.dataset.i],side=e.target.classList.contains('l')?'start':'end';select(+seg.dataset.i,false);
-    drag(e,ev=>{const t=Math.round(at(ev)*100)/100;
-      if(side==='start')s.start=Math.min(t,s.end-.05);else s.end=Math.max(t,s.start+.05);
-      setDirty(true);renderTimeline();renderSegs();seek(side==='start'?s.start:s.end)})
+    const i=+seg.dataset.i,side=e.target.classList.contains('l')?'start':'end';select(i,false);
+    const nb=e.altKey?null:neighbour(i,side);  // decided once at grab time so a fast drag cannot pick up a new neighbour
+    drag(e,ev=>{moveEdge(i,side,at(ev),nb);setDirty(true);renderTimeline();renderSegs();seek(S.segs[i][side])})
   }else{
     if(seg)select(+seg.dataset.i,false);
     v.pause();seek(at(e));drag(e,ev=>seek(at(ev)))}});
@@ -815,6 +817,31 @@ function addSegment(){
   S.segs.push({label,start:Math.round(t*100)/100,end:Math.round(Math.min(dur(),t+1)*100)/100});
   S.sel=S.segs.length-1;setDirty(true);renderSegs();renderTimeline()}
 $('add').onclick=addSegment;
+// The segment whose opposite edge touches segment i's `side` edge (so the two share one boundary), or null.
+function neighbour(i,side){
+  const at=S.segs[i][side],other=side==='start'?'end':'start';
+  return S.segs.find((x,j)=>j!==i&&Math.abs(x[other]-at)<=LINK_TOL)||null}
+// Move one edge of segment i to t; a linked neighbour's touching edge follows, so no gap or overlap opens.
+// Both segments keep at least MIN_SEG seconds.
+function moveEdge(i,side,t,nb){
+  const s=S.segs[i];let lo,hi;
+  if(side==='start'){lo=nb?nb.start+MIN_SEG:0;hi=s.end-MIN_SEG}else{lo=s.start+MIN_SEG;hi=nb?nb.end-MIN_SEG:dur()}
+  t=r2(clamp(t,lo,hi));s[side]=t;if(nb)nb[side==='start'?'end':'start']=t}
+const setEdge=(i,side)=>{moveEdge(i,side,cur(),neighbour(i,side));setDirty(true);renderSegs();renderTimeline()};
+// Split the subtask under the playhead in two. On an empty episode it first creates one subtask covering the
+// whole episode, so pressing K at each boundary while the video plays labels the episode with no gaps.
+function splitSegment(){
+  if(!cinfo()||!labels().length){toast('Create/select a label template first.','err');return}
+  const L=labels(),t=r2(cur());
+  if(!S.segs.length)S.segs.push({label:L[0],start:0,end:Math.floor(dur()*100)/100});
+  const i=S.segs.findIndex(s=>s.start+MIN_SEG<=t+1e-9&&t<=s.end-MIN_SEG+1e-9);
+  if(i<0){S.sel=S.segs.length-1;setDirty(true);renderSegs();renderTimeline();
+    if(S.segs.length>1||t>MIN_SEG)toast('Move the playhead inside a subtask to split it.','err');return}
+  const s=S.segs[i],used=new Set(S.segs.map(x=>x.label)),after=L.slice(L.indexOf(s.label)+1);
+  const label=after.find(l=>!used.has(l))||after[0]||s.label;  // next unused step in template order
+  S.segs.splice(i+1,0,{label,start:t,end:s.end});s.end=t;
+  S.sel=i+1;setDirty(true);renderSegs();renderTimeline()}
+$('split').onclick=splitSegment;
 function renderSegs(){
   const box=$('segs');box.replaceChildren();
   if(!S.segs.length)box.append(el('div',{className:'segnone',textContent:'No subtasks yet. Press “＋ Add subtask” or generate an AI draft.'}));
@@ -826,7 +853,7 @@ function renderSegs(){
     const num=k=>{const n=el('input',{type:'number',step:'0.01',min:'0',value:fmt(s[k]),title:k});
       n.onchange=()=>{s[k]=Math.round((parseFloat(n.value)||0)*100)/100;setDirty(true);renderTimeline()};return n};
     const btn=(txt,tip,fn)=>{const b=el('button',{className:'ghost',textContent:txt,title:tip});b.onclick=e=>{e.stopPropagation();fn()};return b};
-    const setTo=k=>()=>{s[k]=Math.round(cur()*100)/100;setDirty(true);renderSegs();renderTimeline()};
+    const setTo=k=>()=>setEdge(i,k);
     row.append(sel,num('start'),num('end'),el('div',{className:'acts'},[
       btn('⇤','Start = playhead (S)',setTo('start')),btn('⇥','End = playhead (E)',setTo('end')),
       btn('✕','Delete',()=>{S.segs.splice(i,1);S.sel=-1;setDirty(true);renderSegs();renderTimeline()})]));
@@ -909,8 +936,9 @@ document.addEventListener('keydown',e=>{
   else if(e.key==='ArrowLeft'){e.preventDefault();step(-1,e.shiftKey)}
   else if(e.key==='ArrowRight'){e.preventDefault();step(1,e.shiftKey)}
   else if(e.key==='a'||e.key==='A')addSegment();
-  else if((e.key==='s'||e.key==='S')&&s){s.start=Math.round(cur()*100)/100;setDirty(true);renderSegs();renderTimeline()}
-  else if((e.key==='e'||e.key==='E')&&s){s.end=Math.round(cur()*100)/100;setDirty(true);renderSegs();renderTimeline()}});
+  else if(e.key==='k'||e.key==='K')splitSegment();
+  else if((e.key==='s'||e.key==='S')&&s)setEdge(S.sel,'start');
+  else if((e.key==='e'||e.key==='E')&&s)setEdge(S.sel,'end');});
 window.addEventListener('beforeunload',e=>{if(S.dirty){e.preventDefault();e.returnValue=''}});
 boot().catch(e=>toast(e.message,'err'));
 </script></body></html>
