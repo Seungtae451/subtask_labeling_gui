@@ -30,8 +30,8 @@ GAP_TOL = 0.05  # seconds; edge-drag rounding must not count as a gap
 HIDDEN_CAMERA = re.compile(r"wrist|hand", re.I)  # only the head/body camera is shown
 LOCK = threading.RLock()
 GPU_LOCK = threading.Lock()
-BATCH = {"running": False, "stop": False, "done": 0, "total": 0, "current": None, "failed": []}
-APP = {"ds": None, "model": None, "models": {}, "port": 0, "load_4bit": False}
+BATCH = {"running": False, "stop": False, "done": 0, "total": 0, "current": None, "failed": [], "examples": []}
+APP = {"ds": None, "model": None, "models": {}, "port": 0, "load_4bit": False, "examples": 2}
 
 
 # ----------------------------------------------------------------------------- labels
@@ -183,12 +183,39 @@ class Dataset:
         a = self.ann["episodes"].get(str(ep))
         return "none" if not a else "approved" if a.get("approved") else "draft"
 
+    def ai_draft(self, ep):
+        """True for an unapproved draft the model wrote and the person has not saved since. Drafts saved before
+        "source" existed came from the batch button, so they count as AI drafts."""
+        a = self.ann["episodes"].get(str(ep))
+        return bool(a) and not a.get("approved") and a.get("source", "ai") == "ai"
+
+    def learn_from(self, ep, labels, cam, k):
+        """Approved episodes with the same label list, as few-shot examples for drafting `ep`: the person's own
+        corrected boundaries teach the model what each step looks like. Same task text first, then closest length.
+        Also returns the typical share of the episode each step takes over ALL approved episodes (a timing prior)."""
+        approved = []
+        for key, a in self.ann["episodes"].items():
+            i = int(key)
+            if i != ep and i in self.episodes and a.get("approved") and a.get("labels") == labels and a.get("segments"):
+                approved.append((i, a["segments"]))
+        prior = step_prior([(segs, self.duration(i)) for i, segs in approved], labels)
+        task = (self.episodes[ep].get("tasks") or [""])[0] if ep in self.episodes else ""
+        dur = self.duration(ep) if ep in self.episodes else 0.0
+        approved.sort(key=lambda x: ((self.episodes[x[0]].get("tasks") or [""])[0] != task,
+                                     abs(self.duration(x[0]) - dur), x[0]))
+        examples = []
+        for i, segs in approved[:max(0, k)]:
+            video, offset, duration = self.video(i, cam)
+            examples.append({"ep": i, "video": video, "offset": offset, "duration": duration,
+                             "segments": [dict(s) for s in segs]})
+        return examples, prior
+
     def summary(self):
         eps = []
         for i in sorted(self.episodes):
             tasks = self.episodes[i].get("tasks") or []
             eps.append({"i": i, "dur": round(self.duration(i), 2), "task": tasks[0] if tasks else "",
-                        "status": self.status(i), "n": len(self.ann["episodes"].get(str(i), {}).get("segments", []))})
+                        "status": self.status(i), "ai": self.ai_draft(i), "n": len(self.ann["episodes"].get(str(i), {}).get("segments", []))})
         default = self.cams[0]
         return {"name": self.root.name, "root": str(self.root), "fps": self.fps, "cams": self.cams,
                 "default_cam": default, "episodes": eps, "templates": self.ann["templates"]}
@@ -207,20 +234,84 @@ class Dataset:
         segments = clean_segments(segments)
         return labels, segments, validate_segments(segments, labels, self.duration(ep))
 
-    def save(self, ep, template, segments, approve):
+    def save(self, ep, template, segments, approve, source="human"):
+        """source: "ai" for an untouched model draft, "human" once the person saved it (only "ai" drafts are redone)."""
         labels, segments, issues = self.review(ep, template, segments)
         if approve and issues:
             return issues
-        self.ann["episodes"][str(ep)] = {"template": template, "labels": labels, "segments": segments, "approved": approve}
+        self.ann["episodes"][str(ep)] = {"template": template, "labels": labels, "segments": segments,
+                                         "approved": approve, "source": source}
         write_json_atomic(self.ann_path, self.ann)
         return []
 
 
 # ----------------------------------------------------------------------------- AI draft (local Qwen3-VL)
 
-def sample_frames(path, offset, duration, count=24, side=448):
+def step_prior(labelled, labels):
+    """[(label, median share of episode, median seconds, n)] from approved (segments, duration) pairs."""
+    def median(xs):
+        xs = sorted(xs)
+        return (xs[len(xs) // 2] + xs[(len(xs) - 1) // 2]) / 2
+    out = []
+    for name in labels:
+        spans = [(s["end"] - s["start"], d) for segs, d in labelled for s in segs if s["label"] == name and d > 0]
+        if spans:
+            out.append((name, median([a / d for a, d in spans]), median([a for a, _ in spans]), len(spans)))
+    return out
+
+
+def example_times(duration, segments, count=10, near=0.4, cap=16):
+    """Frame times for a worked example: a uniform sweep plus one frame just before and just after every
+    human-placed boundary, so the model sees exactly what the scene looks like when a step changes."""
+    cuts = sorted(s["start"] for s in segments)[1:][:cap // 2]
+    out = [round(t, 3) for c in cuts for t in (c - near, c + near) if 0 <= t < duration]
+    for t in (duration * (i + 0.5) / count for i in range(count)):
+        if all(abs(t - u) >= 0.1 for u in out):  # closer than ~1 frame would read the same image twice
+            out.append(round(t, 3))
+    return sorted(out)
+
+
+def draft_prompt(duration, labels, prior=None, worked=False):
+    steps = "\n".join(f"{i}. {name}" for i, name in enumerate(labels, 1))
+    text = (
+        f"You are annotating one robot demonstration filmed by its head camera. It lasts {duration:.1f} seconds. "
+        "The frames below are in time order, each preceded by its timestamp in seconds.\n"
+        f"Subtask steps, in the expected order:\n{steps}\n"
+        "Split the WHOLE episode into these steps. Rules:\n"
+        f"- The segments must cover the episode completely with no gaps: the first starts at 0.0, the last ends at {duration:.1f}, "
+        "and each segment starts exactly where the previous one ends.\n"
+        "- Idle, waiting or transition time belongs to the step in progress or the next step; never leave time unlabeled.\n"
+        "- Use each step exactly once, in the order above, with no overlap.\n"
+        "- Place each boundary where the visible action changes.\n"
+    )
+    if worked:
+        text += ("- The earlier episodes in this conversation were labeled by a human expert. Place boundaries the same "
+                 "way they did: match the visual moment at which each of their steps starts, not just the timing.\n")
+    if prior:
+        shares = "; ".join(f"{labels.index(name) + 1}. {name} ~{share * 100:.0f}% (~{secs:.1f}s)"
+                           for name, share, secs, _n in prior)
+        text += (f"- In {max(n for *_, n in prior)} human-checked episodes the typical length of each step was: {shares}. "
+                 "Use this as a rough guide only; the frames decide.\n")
+    return text + 'Answer with JSON only: {"segments":[{"step":1,"start":0.0,"end":4.2},{"step":2,"start":4.2,"end":9.0}]}'
+
+
+def answer_json(segments, labels):
+    ordered = sorted(segments, key=lambda s: s["start"])
+    return json.dumps({"segments": [{"step": labels.index(s["label"]) + 1, "start": round(s["start"], 1),
+                                     "end": round(s["end"], 1)} for s in ordered if s["label"] in labels]})
+
+
+def frames_content(frames):
+    content = []
+    for t, image in frames:
+        content += [{"type": "text", "text": f"t={t:.1f}s"}, {"type": "image", "image": image}]
+    return content
+
+
+def sample_frames(path, offset, duration, count=24, side=448, times=None):
     import av
-    targets = [duration * (i + 0.5) / count for i in range(count)]
+    targets = sorted(times) if times else [duration * (i + 0.5) / count for i in range(count)]
+    count = len(targets)
     frames = []
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
@@ -249,6 +340,7 @@ class Drafter:
         self.dir = Path(model_dir).expanduser().resolve()
         self.name = self.dir.name
         self.model = self.processor = None
+        self.example_cache = {}  # (video, offset, segments) -> frames; examples repeat across a whole batch
 
     def ready(self):
         return (self.dir / "config.json").is_file()
@@ -281,51 +373,65 @@ class Drafter:
         self.processor = AutoProcessor.from_pretrained(self.dir, local_files_only=True)
         self.model = AutoModelForImageTextToText.from_pretrained(self.dir, **args)
 
-    def draft(self, path, offset, duration, labels):
+    def example_frames(self, ex, side=336):
+        key = (str(ex["video"]), ex["offset"], json.dumps(ex["segments"]))
+        if key not in self.example_cache:
+            if len(self.example_cache) > 32:
+                self.example_cache.clear()
+            self.example_cache[key] = sample_frames(ex["video"], ex["offset"], ex["duration"], side=side,
+                                                    times=example_times(ex["duration"], ex["segments"]))
+        return self.example_cache[key]
+
+    def messages(self, frames, duration, labels, examples=(), prior=None):
+        """Chat for one draft. Each approved example is a finished question/answer pair (its frames, then the
+        person's own segments as the assistant's reply), so the model copies how this person cuts steps."""
+        msgs = []
+        for ex in examples:
+            msgs.append({"role": "user", "content": [{"type": "text", "text": draft_prompt(ex["duration"], labels)}]
+                         + frames_content(self.example_frames(ex))})
+            msgs.append({"role": "assistant", "content": [{"type": "text", "text": answer_json(ex["segments"], labels)}]})
+        msgs.append({"role": "user", "content": [{"type": "text", "text": draft_prompt(duration, labels, prior, bool(examples))}]
+                     + frames_content(frames)})
+        return msgs
+
+    def draft(self, path, offset, duration, labels, examples=(), prior=None):
         frames = sample_frames(path, offset, duration)
-        steps = "\n".join(f"{i}. {name}" for i, name in enumerate(labels, 1))
-        prompt = (
-            f"You are annotating one robot demonstration filmed by its head camera. It lasts {duration:.1f} seconds. "
-            "The frames below are in time order, each preceded by its timestamp in seconds.\n"
-            f"Subtask steps, in the expected order:\n{steps}\n"
-            "Split the WHOLE episode into these steps. Rules:\n"
-            f"- The segments must cover the episode completely with no gaps: the first starts at 0.0, the last ends at {duration:.1f}, "
-            "and each segment starts exactly where the previous one ends.\n"
-            "- Idle, waiting or transition time belongs to the step in progress or the next step; never leave time unlabeled.\n"
-            "- Use each step exactly once, in the order above, with no overlap.\n"
-            "- Place each boundary where the visible action changes.\n"
-            'Answer with JSON only: {"segments":[{"step":1,"start":0.0,"end":4.2},{"step":2,"start":4.2,"end":9.0}]}'
-        )
-        content = [{"type": "text", "text": prompt}]
-        for t, image in frames:
-            content += [{"type": "text", "text": f"t={t:.1f}s"}, {"type": "image", "image": image}]
+        msgs = self.messages(frames, duration, labels, examples, prior)
         with GPU_LOCK:
             if self.model is None:
                 self._load()
             inputs = self.processor.apply_chat_template(
-                [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
+                msgs, tokenize=True, add_generation_prompt=True,
                 return_dict=True, return_tensors="pt", enable_thinking=False).to(self.model.device)
             out = self.model.generate(**inputs, max_new_tokens=1024, do_sample=False)
             text = self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
         return parse_draft(text, labels, duration)
 
 
-def run_batch(ds, template, labels, cam):
-    """Draft every episode that has no annotation yet; never touches drafts or approved work."""
+def redraftable(ds, ep, redo):
+    return ds.status(ep) == "none" or (redo and ds.ai_draft(ep))
+
+
+def run_batch(ds, template, labels, cam, redo=False):
+    """Draft every unlabeled episode (and, with redo, every untouched AI draft) using the approved episodes as
+    examples. Never touches approved work or drafts the person saved by hand."""
     with LOCK:
-        todo = [ep for ep in sorted(ds.episodes) if ds.status(ep) == "none"]
-    BATCH.update(running=True, stop=False, done=0, total=len(todo), current=None, failed=[])
+        todo = [ep for ep in sorted(ds.episodes) if redraftable(ds, ep, redo)]
+    BATCH.update(running=True, stop=False, done=0, total=len(todo), current=None, failed=[], examples=[])
     try:
         for ep in todo:
             if BATCH["stop"]:
                 break
             BATCH["current"] = ep
             try:
-                video, offset, duration = ds.video(ep, cam)
-                segs = APP["model"].draft(video, offset, duration, labels)
+                with LOCK:  # re-read each time: episodes the person approves during the batch teach the rest
+                    video, offset, duration = ds.video(ep, cam)
+                    examples, prior = ds.learn_from(ep, labels, cam, APP["examples"])
+                BATCH["examples"] = [ex["ep"] for ex in examples]
+                segs = APP["model"].draft(video, offset, duration, labels, examples, prior)
                 with LOCK:
-                    if ds.status(ep) == "none":  # the user may have saved it meanwhile
-                        ds.save(ep, template, segs, False)
+                    if redraftable(ds, ep, redo):  # the user may have saved it meanwhile
+                        ds.save(ep, template, segs, False, source="ai")
             except Exception as exc:  # keep going: one bad episode (OOM, unreadable video) must not stop the batch
                 BATCH["failed"].append(f"Episode {ep}: {type(exc).__name__}: {exc}")
             BATCH["done"] += 1
@@ -435,7 +541,8 @@ class Handler(BaseHTTPRequestHandler):
                     if req["cam"] not in ds.cams:
                         raise ValueError("Unknown camera.")
                     BATCH["running"] = True  # claim now so a double click cannot start two workers
-                    threading.Thread(target=run_batch, args=(ds, req["template"], labels, req["cam"]), daemon=True).start()
+                    threading.Thread(target=run_batch, args=(ds, req["template"], labels, req["cam"], bool(req.get("redo"))),
+                                     daemon=True).start()
                     return self.reply(dict(BATCH))
                 ep = int(req["ep"])
                 if path == "/api/check":
@@ -448,9 +555,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not labels:
                         raise ValueError("Select or create a label template first.")
                     video, offset, duration = ds.video(ep, req["cam"])
+                    examples, prior = ds.learn_from(ep, labels, req["cam"], APP["examples"])
             if path == "/api/draft":  # slow: run outside LOCK so the UI stays responsive
-                segs = APP["model"].draft(video, offset, duration, labels)
-                return self.reply({"segments": segs, "issues": validate_segments(segs, labels, duration)})
+                segs = APP["model"].draft(video, offset, duration, labels, examples, prior)
+                return self.reply({"segments": segs, "issues": validate_segments(segs, labels, duration),
+                                   "examples": [ex["ep"] for ex in examples]})
             self.reply({"error": "Not found"}, 404)
         except (KeyError, ValueError, TypeError, OSError, ImportError, RuntimeError) as exc:
             self.reply({"error": f"{type(exc).__name__}: {exc}"}, 400)
@@ -508,6 +617,14 @@ def selftest():
     assert validate_segments(d, labels, 18.476) == [] or validate_segments(d, ["reach", "grasp"], 18.476) == [], d
     assert any("Gaps" in i for i in validate_segments([seg("reach", 0, 1), seg("grasp", 2, 3), seg("place", 3, 3.5)], labels, 4))
     assert not any("Gaps" in i for i in validate_segments([seg("reach", 0, 1), seg("grasp", 1, 2), seg("place", 2, 3)], labels, 3))
+    ex = [seg("reach", 0, 2), seg("grasp", 2, 5), seg("place", 5, 10)]
+    times = example_times(10, ex)
+    assert {1.6, 2.4, 4.6, 5.4} <= set(times) and times == sorted(times) and all(0 <= t < 10 for t in times), times
+    assert json.loads(answer_json(list(reversed(ex)), labels))["segments"][0] == {"step": 1, "start": 0, "end": 2}
+    prior = step_prior([(ex, 10), ([seg("reach", 0, 4), seg("grasp", 4, 6), seg("place", 6, 20)], 20)], labels)
+    assert [(n, round(f, 2), k) for n, f, _, k in prior] == [("reach", 0.2, 2), ("grasp", 0.2, 2), ("place", 0.6, 2)], prior
+    assert "~20%" in draft_prompt(10, labels, prior, True) and "human expert" in draft_prompt(10, labels, prior, True)
+    assert "human" not in draft_prompt(10, labels)
     print("selftest ok")
 
 
@@ -516,6 +633,8 @@ def main():
     parser.add_argument("--dataset", help="LeRobot dataset folder (can also be entered in the page)")
     parser.add_argument("--model", help="local model folder to start with (default: ./models/Qwen3.5-27B-GPTQ-Int4, else the first folder in ./models)")
     parser.add_argument("--load-4bit", action="store_true", help="quantize full-precision models to 4-bit on load (needs bitsandbytes)")
+    parser.add_argument("--examples", type=int, default=2,
+                        help="approved episodes shown to the model as worked examples per draft (0 = off; each costs ~2k tokens)")
     parser.add_argument("--port", type=int, default=7861)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--selftest", action="store_true")
@@ -523,6 +642,7 @@ def main():
     if args.selftest:
         return selftest()
     APP["load_4bit"] = args.load_4bit
+    APP["examples"] = max(0, args.examples)
     APP["models"] = find_models(args.model)
     start = Path(args.model).name if args.model else DEFAULT_MODEL.name if DEFAULT_MODEL.name in APP["models"] else next(iter(APP["models"]), None)
     APP["model"] = Drafter(APP["models"][start] if start else DEFAULT_MODEL)
@@ -577,7 +697,7 @@ aside{border-right:1px solid var(--line)}section.side{border-left:1px solid var(
 .h{padding:12px 14px 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:var(--mute);display:flex;align-items:center;justify-content:space-between}
 .chips{display:flex;gap:6px;padding:0 14px 10px}
 .chip{padding:3px 10px;font-size:12px;border-radius:99px}
-.batch{padding:0 14px 10px}.batch button{width:100%;font-size:12px}#bprog{font-size:12px;color:var(--mute);margin-top:6px}#bprog .bad{color:#ff8f8f}
+.batch{padding:0 14px 10px}.batch button{width:100%;font-size:12px}.batch label{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mute);margin-top:6px;cursor:pointer}#bprog{font-size:12px;color:var(--mute);margin-top:6px}#bprog .bad{color:#ff8f8f}
 .chip.on{background:#233654;border-color:var(--acc);color:#cfe1ff}
 #eps{overflow-y:auto;overflow-x:hidden;flex:1;padding:0 8px 10px}
 .ep{display:grid;grid-template-columns:10px 1fr auto;gap:8px;align-items:center;padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
@@ -644,7 +764,9 @@ textarea{resize:vertical;min-height:70px}
   <div class="chips" id="chips">
    <button class="chip on" data-f="all">All</button><button class="chip" data-f="review">Needs review</button><button class="chip" data-f="approved">Approved</button>
   </div>
-  <div class="batch"><button id="batch">Draft all unlabeled</button><div id="bprog"></div></div>
+  <div class="batch"><button id="batch">Draft all unlabeled</button>
+   <label title="Unapproved drafts the AI wrote (and you have not saved by hand) are drafted again, learning from your approved episodes"><input type="checkbox" id="redo"> Also redo AI drafts using my approved episodes</label>
+   <div id="bprog"></div></div>
   <div id="eps"></div>
  </aside>
  <div id="center">
@@ -903,7 +1025,8 @@ $('draft').onclick=async()=>{
   const b=$('draft'),old=b.textContent;b.disabled=true;b.replaceChildren(el('span',{className:'spin'}),'AI is reading frames…');
   toast('Running locally on GPU — the first run loads the model and can take a while.');
   try{const r=await api('/api/draft',payload());S.segs=r.segments;S.sel=-1;setDirty(true);renderSegs();renderTimeline();showIssues(r.issues);
-    toast(r.segments.length?'Draft ready — check the boundaries, then Accept.':'The model found no verifiable steps.','good')}
+    const learned=r.examples&&r.examples.length?' (learned from approved episode '+r.examples.join(', ')+')':'';
+    toast(r.segments.length?'Draft ready'+learned+' — check the boundaries, then Accept.':'The model found no verifiable steps.','good')}
   catch(e){toast(e.message,'err')}
   finally{b.disabled=false;b.textContent=old}};
 
@@ -913,6 +1036,7 @@ function showBatch(b){
   const btn=$('batch');btn.textContent=b.running?'Stop after this episode':'Draft all unlabeled';
   const p=$('bprog');p.replaceChildren();
   if(b.total||b.running)p.append(b.running?`Drafting ${b.done} / ${b.total}…`:`Done ${b.done} / ${b.total}${b.failed.length?'':' ✓'}`);
+  if(b.running&&b.examples&&b.examples.length)p.append(el('div',{textContent:'Learning from approved episode '+b.examples.join(', ')}));
   b.failed.forEach(f=>p.append(el('div',{className:'bad',textContent:f})))}
 async function pollBatch(){
   const b=await api('/api/batch');showBatch(b);
@@ -926,10 +1050,14 @@ $('batch').onclick=async()=>{
     if($('batch').textContent.startsWith('Stop')){showBatch(await api('/api/draftstop',{}));return}
     if(!S.ds)throw new Error('Load a dataset first.');
     if(!S.tpl)throw new Error('Select or create a label template first.');
-    const n=S.ds.episodes.filter(e=>e.status==='none').length;
-    if(!n)throw new Error('Every episode already has labels.');
-    if(!confirm('Draft '+n+' unlabeled episode(s) with the AI? Drafts and approved episodes are left alone.'))return;
-    showBatch(await api('/api/draftall',{template:S.tpl,cam:S.cam}));
+    const redo=$('redo').checked,eps=S.ds.episodes;
+    const n=eps.filter(e=>e.status==='none').length,m=redo?eps.filter(e=>e.status==='draft'&&e.ai).length:0;
+    const k=eps.filter(e=>e.status==='approved').length;
+    if(!n&&!m)throw new Error(redo?'Nothing to draft: every episode is approved or was edited by you.':'Every episode already has labels.');
+    const what=[n?n+' unlabeled episode(s)':'',m?m+' AI draft(s) you have not edited':''].filter(Boolean).join(' and ');
+    if(!confirm('Draft '+what+' with the AI?\n'+(k?'Your '+k+' approved episode(s) are used as examples.':'No approved episodes yet, so there is nothing to learn from.')
+      +'\nApproved episodes and drafts you saved yourself are left alone.'))return;
+    showBatch(await api('/api/draftall',{template:S.tpl,cam:S.cam,redo}));
     poll=setInterval(()=>pollBatch().catch(e=>toast(e.message,'err')),2000)}
   catch(e){toast(e.message,'err')}};
 
