@@ -121,7 +121,7 @@ python subtask_label_gui.py --dataset /data/rby1_pick_place
 실행하면 터미널에 주소가 출력되고 브라우저가 자동으로 열립니다.
 
 ```
-Subtask label GUI: http://127.0.0.1:7861/  (offline, loopback only)  model: .../models/Qwen3.5-27B-GPTQ-Int4
+Subtask label GUI: http://127.0.0.1:7861/  (offline, loopback only)  model: .../models/Qwen3-VL-8B-Instruct
 ```
 
 ### 3.1 실행 옵션
@@ -129,7 +129,7 @@ Subtask label GUI: http://127.0.0.1:7861/  (offline, loopback only)  model: .../
 | 옵션 | 설명 |
 |---|---|
 | `--dataset <폴더>` | 시작할 때 불러올 데이터셋. 생략하면 화면에서 경로를 입력 |
-| `--model <폴더>` | 처음 선택할 모델 폴더. 생략하면 `models/Qwen3.5-27B-GPTQ-Int4`, 없으면 `models/` 의 첫 폴더 |
+| `--model <폴더>` | 처음 선택할 모델 폴더. 생략하면 `models/Qwen3-VL-8B-Instruct`, 없으면 `models/` 의 첫 폴더 |
 | `--load-4bit` | bf16 모델을 4-bit 로 양자화해서 올림 (`bitsandbytes` 필요). 이미 GPTQ/AWQ 인 모델에는 영향 없음 |
 | `--port <번호>` | 포트 변경 (기본 7861). `--port 0` 은 빈 포트를 자동 선택 |
 | `--no-browser` | 브라우저 자동 열기 끄기 |
