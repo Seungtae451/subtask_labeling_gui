@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent
 MODELS_DIR = HERE / "models"
-DEFAULT_MODEL = MODELS_DIR / "Qwen3.5-27B-GPTQ-Int4"
+DEFAULT_MODEL = MODELS_DIR / "Qwen3-VL-8B-Instruct"
 GAP_TOL = 0.05  # seconds; edge-drag rounding must not count as a gap
 HIDDEN_CAMERA = re.compile(r"wrist|hand", re.I)  # only the head/body camera is shown
 LOCK = threading.RLock()
@@ -814,7 +814,7 @@ def selftest():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", help="LeRobot dataset folder (can also be entered in the page)")
-    parser.add_argument("--model", help="local model folder to start with (default: ./models/Qwen3.5-27B-GPTQ-Int4, else the first folder in ./models)")
+    parser.add_argument("--model", help="local model folder to start with (default: ./models/Qwen3-VL-8B-Instruct, else the first folder in ./models)")
     parser.add_argument("--load-4bit", action="store_true", help="quantize full-precision models to 4-bit on load (needs bitsandbytes)")
     parser.add_argument("--examples", type=int, default=2,
                         help="approved episodes shown to the model as worked examples per draft (0 = off; each costs ~2k tokens)")
