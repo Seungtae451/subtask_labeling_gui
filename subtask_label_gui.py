@@ -546,6 +546,14 @@ class Drafter:
         self.processor = AutoProcessor.from_pretrained(self.dir, local_files_only=True)
         self.model = AutoModelForImageTextToText.from_pretrained(self.dir, **args)
 
+    def template_kwargs(self):
+        """enable_thinking=False only for chat templates that read it (Qwen3.5 / Qwen3 thinking models). Qwen3-VL
+        Instruct's template does not, and transformers then forwards the unknown kwarg to processor.__call__ and
+        warns on every draft ("Kwargs passed to processor.__call__ have to be in processor_kwargs")."""
+        tpl = getattr(self.processor, "chat_template", None)
+        text = json.dumps(tpl) if isinstance(tpl, dict) else str(tpl or "")
+        return {"enable_thinking": False} if "enable_thinking" in text else {}
+
     def example_frames(self, ex, side=336):
         key = (str(ex["video"]), ex["offset"], json.dumps(ex["segments"]))
         if key not in self.example_cache:
@@ -575,7 +583,7 @@ class Drafter:
                 self._load()
             inputs = self.processor.apply_chat_template(
                 msgs, tokenize=True, add_generation_prompt=True,
-                return_dict=True, return_tensors="pt", enable_thinking=False).to(self.model.device)
+                return_dict=True, return_tensors="pt", **self.template_kwargs()).to(self.model.device)
             out = self.model.generate(**inputs, max_new_tokens=1024, do_sample=False)
             text = self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
         return parse_draft(text, labels, duration)
@@ -808,6 +816,11 @@ def selftest():
         raise AssertionError("a sub-frame subtask must be rejected")
     except ValueError:
         pass
+    d = Drafter(HERE)
+    d.processor = type("P", (), {"chat_template": "{% if enable_thinking is defined %}x{% endif %}"})()
+    assert d.template_kwargs() == {"enable_thinking": False}
+    d.processor.chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    assert d.template_kwargs() == {}
     print("selftest ok")
 
 
