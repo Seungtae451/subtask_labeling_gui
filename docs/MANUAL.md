@@ -22,7 +22,7 @@ LeRobot 데이터셋의 **헤드(바디) 카메라 영상**을 보면서 에피�
 10. [검사, 저장, 승인](#10-검사-저장-승인)
 11. [저장 파일 형식](#11-저장-파일-형식)
 12. [권장 작업 흐름](#12-권장-작업-흐름)
-13. [AI 초안 학습 (준비 중)](#13-ai-초안-학습-준비-중)
+13. [AI 초안이 승인된 에피소드에서 배우는 방식](#13-ai-초안이-승인된-에피소드에서-배우는-방식)
 14. [문제 해결](#14-문제-해결)
 15. [자주 묻는 질문](#15-자주-묻는-질문)
 
@@ -36,7 +36,7 @@ LeRobot 데이터셋의 **헤드(바디) 카메라 영상**을 보면서 에피�
 | 주소 | `http://127.0.0.1:7861/` (기본 포트 7861) |
 | 지원 데이터 | LeRobot **v2.1** (에피소드마다 mp4 하나), **v3** (mp4 하나에 여러 에피소드) |
 | 표시 카메라 | 헤드/바디 카메라만. 이름에 `wrist`, `hand` 가 들어간 카메라는 숨김 |
-| AI 초안 | `./models/` 아래의 로컬 VL 모델, GPU 1장 (RTX 4090 24 GB 기준) |
+| AI 초안 | `./models/` 아래의 로컬 VL 모델 (기본 `Qwen3-VL-8B-Instruct`), GPU 1장 (RTX 4090 24 GB 기준). 승인된 에피소드를 예시로 보고 배움 |
 | 결과 | 승인된 라벨: **LeRobot 공식 형식** (`data/*.parquet` 의 `language_persistent` 컬럼)<br>작업 중 초안·템플릿: `<데이터셋>/meta/subtask_annotations.json` |
 | 네트워크 | 완전 오프라인. 127.0.0.1 에서만 열리고, 외부로 요청을 보내지 않음 |
 | 원본 보호 | mp4 는 건드리지 않음. Accept 때만 `data/*.parquet` 와 `meta/info.json` 을 고치며, 처음 고치기 전에 원본을 `<데이터셋>/.subtask_label_backup/` 에 복사 |
@@ -65,7 +65,7 @@ LeRobot 데이터셋의 **헤드(바디) 카메라 영상**을 보면서 에피�
 pip install pyarrow av
 ```
 
-- `pyarrow` : LeRobot v3 의 `meta/episodes/*.parquet` 을 읽을 때 필요합니다. v2.1 만 쓴다면 없어도 됩니다.
+- `pyarrow` : **필수**입니다. v3 의 `meta/episodes/*.parquet` 을 읽고, Accept 할 때 `data/*.parquet` 에 라벨을 쓰는 데 씁니다 (v2.1 도 Accept 에 필요).
 - `av` (PyAV) : AI 초안용 프레임 추출에 필요합니다.
 
 AI 초안까지 쓸 때:
@@ -79,9 +79,11 @@ pip install transformers accelerate pillow
 
 | 모델 형식 | 추가 패키지 |
 |---|---|
+| 일반 bf16 모델을 그대로 (**기본값** `Qwen3-VL-8B-Instruct`, 약 17 GB) | 추가 없음 |
 | GPTQ 4-bit 모델 (예: `Qwen3.5-27B-GPTQ-Int4`) | `pip install gptqmodel optimum` |
 | 일반(bf16) 모델을 4-bit 로 줄여서 올릴 때 (`--load-4bit`) | `pip install bitsandbytes` |
-| 일반 bf16 모델을 그대로 (예: Qwen3-VL-8B, 약 16~18 GB) | 추가 없음 |
+
+`Qwen3-VL` 을 쓰려면 이를 지원하는 최신 `transformers` 가 필요합니다. 모델 로드에서 `Unrecognized model` 같은 오류가 나면 `pip install -U transformers` 를 먼저 해 보세요.
 
 ### 2.3 모델 폴더 준비
 
@@ -91,8 +93,8 @@ pip install transformers accelerate pillow
 subtask_labeling_gui/
   subtask_label_gui.py
   models/
-    Qwen3-VL-8B-Instruct/        # config.json 이 있어야 인식됨
-    Qwen3.5-27B-GPTQ-Int4/
+    Qwen3-VL-8B-Instruct/        # 기본 모델. config.json 이 있어야 인식됨
+    Qwen3.5-27B-GPTQ-Int4/       # 선택 사항
 ```
 
 예시 (인터넷 되는 PC에서):
@@ -131,6 +133,7 @@ Subtask label GUI: http://127.0.0.1:7861/  (offline, loopback only)  model: .../
 | `--dataset <폴더>` | 시작할 때 불러올 데이터셋. 생략하면 화면에서 경로를 입력 |
 | `--model <폴더>` | 처음 선택할 모델 폴더. 생략하면 `models/Qwen3-VL-8B-Instruct`, 없으면 `models/` 의 첫 폴더 |
 | `--load-4bit` | bf16 모델을 4-bit 로 양자화해서 올림 (`bitsandbytes` 필요). 이미 GPTQ/AWQ 인 모델에는 영향 없음 |
+| `--examples <개수>` | AI 초안 한 번에 예시로 보여 줄 승인된 에피소드 수 (기본 2, `0` 이면 끔). 13장 참고 |
 | `--port <번호>` | 포트 변경 (기본 7861). `--port 0` 은 빈 포트를 자동 선택 |
 | `--no-browser` | 브라우저 자동 열기 끄기 |
 | `--export` | 승인된 에피소드 전부를 LeRobot 공식 형식으로 데이터셋에 쓰고 종료 (`--dataset` 필요, 화면 없음). 11.2 참고 |
@@ -210,8 +213,9 @@ ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>
 │ Approved     │                                   │  구간 목록           │
 │ [Draft all   │ ▶Play ◀‹ ›▶ 속도     ✂Split ＋Add  │ 검사 결과            │
 │  unlabeled]  │ ─────────── 타임라인 ───────────── │ [Generate AI draft] │
-│ ● Episode 0  │ 단축키 안내                        │ [Check] [Save draft]│
-│ ● Episode 1  │                                   │ [Accept episode]    │
+│ □ Also redo  │ 단축키 안내                        │ [Check] [Save draft]│
+│ [Sync …]     │                                   │ [Accept episode]    │
+│ ● Episode 0  │                                   │                     │
 └──────────────┴───────────────────────────────────┴─────────────────────┘
 ```
 
@@ -234,6 +238,11 @@ ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>
 
 필터: **All** (전체), **Needs review** (승인 안 된 것 전부), **Approved** (승인된 것).
 각 행에는 에피소드 번호, 작업 설명(task), 길이(초)가 나옵니다.
+
+목록 위에는 일괄 작업 도구가 있습니다.
+
+- **Draft all unlabeled** : 라벨 없는 에피소드 전부에 AI 초안을 만듭니다 (7.2).
+- **Also redo AI drafts using my approved episodes** : 체크하면, 사람이 손대지 않은 AI 초안도 승인된 에피소드를 보고 다시 만듭니다 (13장).
 
 **Sync approved → LeRobot dataset** 버튼은 승인된 에피소드 전부를 데이터셋에 다시 씁니다. 보통은 Accept 할 때마다 자동으로 기록되므로 필요 없고, 11.2 의 경우에만 씁니다.
 
@@ -288,8 +297,8 @@ ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>
 
 1. 에피소드를 열고 템플릿을 선택합니다.
 2. **✨ Generate AI draft** 를 누릅니다. 이미 구간이 있으면 바꿀지 묻습니다.
-3. 모델이 에피소드 전체에서 프레임 24장을 고르게 뽑아 보고, 템플릿 순서대로 구간을 제안합니다.
-4. 결과가 타임라인에 표시되고 검사 결과도 함께 나옵니다. 아직 **저장되지 않은 상태**(`● unsaved`)입니다.
+3. 모델이 에피소드 전체에서 프레임 24장을 고르게 뽑아 보고, 템플릿 순서대로 구간을 제안합니다. 같은 템플릿으로 승인된 에피소드가 있으면 그것을 예시로 함께 봅니다 (13장).
+4. 결과가 타임라인에 표시되고 검사 결과도 함께 나옵니다. 예시를 썼다면 알림에 `Draft ready (learned from approved episode 3, 7)` 처럼 어떤 에피소드에서 배웠는지 표시됩니다. 아직 **저장되지 않은 상태**(`● unsaved`)입니다.
 
 처음 실행할 때는 모델을 GPU 에 올리느라 수십 초에서 몇 분이 걸릴 수 있습니다. 그 다음부터는 빠릅니다.
 
@@ -297,14 +306,16 @@ AI 초안은 항상 0초부터 끝까지 빈틈 없이 채워진 형태로 나�
 
 ### 7.2 전체 일괄 초안 (Draft all unlabeled)
 
-1. 템플릿을 선택하고 왼쪽 **Draft all unlabeled** 를 누릅니다.
-2. 확인 창에서 몇 개를 처리할지 보여 줍니다.
-3. 진행 상황이 `Drafting 3 / 120…` 처럼 표시되고, 끝난 에피소드는 바로 주황(draft)으로 바뀝니다.
+1. 템플릿을 선택하고 왼쪽 **Draft all unlabeled** 를 누릅니다. 손대지 않은 AI 초안도 다시 만들려면 먼저 **Also redo AI drafts using my approved episodes** 를 체크합니다.
+2. 확인 창에서 몇 개를 처리할지, 승인된 에피소드 몇 개를 예시로 쓸지 보여 줍니다.
+3. 진행 상황이 `Drafting 3 / 120…` 처럼 표시되고, 그 아래에 `Learning from approved episode 3, 7` 처럼 지금 예시로 쓰는 에피소드가 나옵니다. 끝난 에피소드는 바로 주황(draft)으로 바뀝니다.
 4. 중간에 멈추려면 같은 버튼(**Stop after this episode**)을 누릅니다. 현재 에피소드까지만 하고 멈춥니다.
 
 안전 장치:
 
-- **라벨이 없는(회색) 에피소드만** 처리합니다. 초안이나 승인된 에피소드는 절대 건드리지 않습니다.
+- 기본은 **라벨이 없는(회색) 에피소드만** 처리합니다.
+- 다시 만들기를 체크해도 **사람이 저장한 초안과 승인된 에피소드는 절대 건드리지 않습니다.** 다시 만드는 것은 AI 가 쓰고 아무도 저장하지 않은 초안뿐입니다.
+- 일괄 처리 중에 사람이 Accept 한 에피소드는 바로 다음 에피소드부터 예시로 쓰입니다.
 - 처리 중에 사용자가 같은 에피소드를 저장했다면 사용자 저장을 우선합니다.
 - 한 에피소드가 실패해도(메모리 부족, 영상 오류 등) 나머지는 계속 진행되고, 실패 목록이 빨간 글씨로 남습니다.
 - 일괄 처리 중에는 모델을 바꿀 수 없습니다.
@@ -313,7 +324,7 @@ AI 초안은 항상 0초부터 끝까지 빈틈 없이 채워진 형태로 나�
 
 ### 7.3 AI 초안의 한계
 
-AI 는 프레임 24장만 보므로 경계가 1~2초 정도 틀리는 경우가 흔합니다. **AI 초안은 출발점일 뿐이며, 반드시 사람이 영상을 보며 경계를 확인한 뒤 Accept 해야 합니다.**
+AI 는 프레임 24장만 보므로, 특히 승인된 예시가 없을 때는 경계가 1~2초 정도 틀리는 경우가 흔합니다. **AI 초안은 출발점일 뿐이며, 반드시 사람이 영상을 보며 경계를 확인한 뒤 Accept 해야 합니다.**
 
 ---
 
@@ -510,7 +521,7 @@ print(row["content"] if row else None)   # 이 프레임의 서브태스크, 예
 | `template` / `labels` | 저장 당시 사용한 템플릿과 그 라벨 목록 사본 |
 | `segments` | `label`, `start`, `end`. 시간은 **에피소드 시작 기준 초** (소수점 3자리까지) |
 | `approved` | `true` = 승인(검사 통과, 데이터셋에 기록됨), `false` = 초안 |
-| `source` | `ai` = 손대지 않은 AI 초안, `human` = 사람이 저장함 |
+| `source` | `ai` = 일괄 초안이 만들고 아무도 저장하지 않음 (다시 만들기 대상), `human` = 사람이 저장함 |
 
 활용 팁:
 
@@ -535,13 +546,15 @@ approved = {int(k): v["segments"] for k, v in ann["episodes"].items() if v["appr
 ## 12. 권장 작업 흐름
 
 1. **템플릿 확정** : 팀이 함께 라벨 이름과 순서를 정하고 템플릿을 저장합니다.
-2. **일괄 초안** : **Draft all unlabeled** 로 전체 에피소드 초안을 만듭니다 (밤새 실행 가능).
-3. **검토** : **Needs review** 필터를 켜고 에피소드를 하나씩 엽니다.
+2. **기준 에피소드 승인** : 대표적인 에피소드 3~5개를 직접(또는 AI 초안을 고쳐서) 꼼꼼히 라벨링하고 Accept 합니다. 이것이 AI 의 예시가 됩니다.
+3. **일괄 초안** : **Also redo AI drafts using my approved episodes** 를 체크하고 **Draft all unlabeled** 로 나머지 초안을 만듭니다 (밤새 실행 가능).
+4. **검토** : **Needs review** 필터를 켜고 에피소드를 하나씩 엽니다.
    - 0.5x~1x 로 한 번 재생하며 경계를 확인합니다.
    - 틀린 경계는 해당 프레임으로 이동한 뒤 `S`/`E` 또는 드래그로 고칩니다.
    - 빠진 단계는 `K` 로 나누어 추가합니다.
-4. **승인** : **Accept episode**. 검사를 통과하면 초록이 되고, LeRobot 데이터셋에 기록되며, 다음 에피소드로 넘어갑니다.
-5. **확인** : **Approved** 필터 개수가 전체 개수와 같아지면 완료입니다.
+5. **승인** : **Accept episode**. 검사를 통과하면 초록이 되고, LeRobot 데이터셋에 기록되며, 다음 에피소드로 넘어갑니다.
+6. **확인** : AI 초안이 자주 틀리면, 승인이 더 쌓인 뒤 3단계를 다시 돌립니다 (사람이 저장한 초안은 그대로 남음).
+7. **완료** : **Approved** 필터 개수가 전체 개수와 같아지면 완료입니다.
 
 판단 기준(팀 공통):
 
@@ -551,10 +564,53 @@ approved = {int(k): v["segments"] for k, v in ann["episodes"].items() if v["appr
 
 ---
 
-## 13. AI 초안 학습 (준비 중)
+## 13. AI 초안이 승인된 에피소드에서 배우는 방식
 
-> 승인되거나 수정된 에피소드로부터 AI 초안이 배우도록 하는 기능을 개발하고 있습니다.
-> 기능이 반영되면 이 절에 사용법, 설정, 주의 사항을 추가합니다. 지금 버전의 AI 초안은 매번 템플릿과 영상만 보고 새로 판단합니다.
+사람이 고쳐서 Accept 한 에피소드가 많아질수록 AI 초안이 팀의 경계 기준에 가까워집니다. 모델 자체를 다시 학습(fine-tuning)하는 것이 아니라, **초안을 만들 때마다 승인된 에피소드를 "풀이 예시"로 함께 보여 주는 방식**(few-shot)입니다. 따라서 따로 학습을 돌릴 필요가 없고, Accept 하는 즉시 다음 초안부터 반영됩니다.
+
+### 13.1 AI 가 보는 것
+
+초안 하나를 만들 때 모델은 다음을 봅니다.
+
+1. **예시 에피소드** (기본 2개) : 승인된 에피소드의 프레임과, 사람이 정한 구간을 정답으로.
+   - 예시마다 고르게 뽑은 프레임 약 10장에 더해, **사람이 정한 경계마다 0.4초 앞과 뒤의 프레임**을 넣습니다. 그래서 모델은 "이 팀은 이런 장면에서 단계를 바꾼다" 를 직접 봅니다.
+2. **단계별 보통 길이** : 승인된 에피소드 전체에서 각 단계가 에피소드의 몇 %, 몇 초 정도인지(중앙값). 참고용일 뿐이며, 프레임 내용이 우선이라고 모델에게 알려 줍니다.
+3. **라벨링할 에피소드** : 프레임 24장.
+
+### 13.2 예시가 고르는 기준
+
+- 승인된 에피소드 중 **라벨 목록이 지금 템플릿과 똑같은** 것만 씁니다. 템플릿을 바꾸면 이전 템플릿으로 승인한 에피소드는 예시에서 빠집니다.
+- 그중에서 **작업 설명(task)이 같은** 에피소드를 먼저, 그다음 **길이가 비슷한** 에피소드를 고릅니다.
+- 라벨링 중인 에피소드 자신은 예시로 쓰지 않습니다.
+- 승인된 에피소드가 하나도 없으면 예전처럼 템플릿과 영상만 보고 판단합니다. 일괄 초안의 확인 창에는 `No approved episodes yet, so there is nothing to learn from.` 이 나옵니다.
+
+### 13.3 이미 만든 초안 다시 만들기
+
+승인이 쌓인 뒤, 예전에 만든 AI 초안을 새 예시로 다시 만들 수 있습니다.
+
+1. 왼쪽 **Also redo AI drafts using my approved episodes** 를 체크합니다.
+2. **Draft all unlabeled** 를 누릅니다. 확인 창에 "라벨 없는 에피소드 N개, 손대지 않은 AI 초안 M개" 가 나옵니다.
+
+무엇이 "손대지 않은 AI 초안" 인지는 작업 파일의 `source` 로 구분합니다 (11.3).
+
+| 상태 | 다시 만드는가 |
+|---|---|
+| 라벨 없음 (회색) | 예 |
+| 일괄 초안으로 만들어진 뒤 아무도 저장하지 않은 초안 (`source: ai`) | 체크했을 때만 예 |
+| 사람이 **Save draft** 한 초안 (`source: human`). **Generate AI draft** 결과를 Save draft 한 것도 포함 | 아니요 |
+| 승인된 에피소드 | 아니요 |
+
+### 13.4 설정과 비용
+
+- 예시 개수는 `--examples <개수>` 로 바꿉니다 (기본 2, `0` 이면 끔).
+- 예시 하나당 입력이 약 2천 토큰 늘어나므로, 초안 하나가 조금 더 오래 걸리고 GPU 메모리를 더 씁니다. 메모리가 부족하면 `--examples 1` 또는 `0` 으로 줄이세요.
+- 예시 프레임은 기억해 두었다가 다시 쓰므로, 일괄 처리에서는 두 번째 에피소드부터 빨라집니다.
+
+### 13.5 효과를 높이는 요령
+
+- 처음 몇 개는 특히 꼼꼼하게 승인하세요. 잘못 승인한 경계도 그대로 예시가 되어 다른 초안에 퍼집니다.
+- 작업 종류(task)가 여러 가지라면 종류마다 1~2개씩 승인해 두면 좋습니다.
+- 틀린 에피소드를 승인했다면, 열어서 고친 뒤 다시 Accept 하거나 Save draft 로 승인을 풀면 예시에서 빠집니다.
 
 ---
 
@@ -616,7 +672,9 @@ python subtask_label_gui.py --dataset /data/rby1_pick_place --port 7862
 | 상단 모델 상태가 `folder missing` | `models/<이름>/config.json` 이 없음. 2.3 참고 |
 | 모델 목록이 `(no model found)` | `models/` 폴더가 없거나 비어 있음 |
 | 첫 실행이 매우 느림 | 모델을 GPU 에 올리는 중. 정상이며 이후에는 빠름 |
-| `CUDA out of memory` / `OutOfMemoryError` | 더 작은 모델(예: 8B) 또는 GPTQ 모델 사용, 또는 `--load-4bit`. GPU 를 쓰는 다른 프로세스 종료 (`nvidia-smi`) |
+| `CUDA out of memory` / `OutOfMemoryError` | 먼저 `--examples 1` 또는 `--examples 0` 으로 예시 수를 줄입니다. 그래도 부족하면 `--load-4bit` 또는 GPTQ 모델을 쓰고, GPU 를 쓰는 다른 프로세스를 종료 (`nvidia-smi`) |
+| AI 초안이 예전보다 느림 | 승인된 에피소드를 예시로 함께 보기 때문입니다 (13.4). 속도가 중요하면 `--examples` 를 줄임 |
+| `Unrecognized model` / `qwen3_vl` 관련 오류 | 설치된 `transformers` 가 Qwen3-VL 을 모름. `pip install -U transformers` |
 | `ImportError … gptqmodel` / `optimum` | GPTQ 모델에 필요. `pip install gptqmodel optimum` |
 | `ImportError … bitsandbytes` | `--load-4bit` 에 필요. `pip install bitsandbytes` |
 | `The model did not return JSON.` / `unreadable JSON` | 모델 응답 형식 오류. 한 번 더 시도하거나 다른 모델 선택 |
