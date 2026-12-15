@@ -48,19 +48,11 @@
                                                                           ──▶ data/*.parquet
 ```
 
-학습할 때는 LeRobot 에서 바로 읽습니다.
-
-```python
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.language_render import active_at
-
-ds = LeRobotDataset("local/rby1_pick_place", root="/data/rby1_pick_place")
-item = ds[123]
-row = active_at(float(item["timestamp"]), persistent=item["language_persistent"], style="subtask")
-print(row["content"] if row else None)   # 예: "grasp"
-```
+자세한 순서와 팀 판단 기준은 [매뉴얼 2장](docs/MANUAL.md#2-권장-작업-흐름)에 있습니다.
 
 ## 빠른 시작
+
+필요한 것: Python 3.10+, 최신 Chrome 또는 Edge. AI 초안까지 쓰려면 NVIDIA GPU (24 GB 권장).
 
 ```bash
 git clone https://github.com/Seungtae451/subtask_labeling_gui.git && cd subtask_labeling_gui
@@ -70,9 +62,9 @@ python subtask_label_gui.py --selftest                  # selftest ok
 python subtask_label_gui.py --dataset /data/rby1_pick_place
 ```
 
-브라우저에서 `http://127.0.0.1:7861/` 이 열립니다.
+브라우저에서 `http://127.0.0.1:7861/` 이 열립니다. 오른쪽 **＋ New template** 으로 라벨을 순서대로 적고 시작하세요.
 
-AI 초안까지 쓰려면 NVIDIA GPU(24 GB 권장)에서 다음을 추가로 설치하고, 모델을 `models/` 에 넣습니다.
+AI 초안까지 쓰려면 다음을 추가로 설치하고, 모델을 `models/` 에 넣습니다.
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cu124   # CUDA 버전에 맞게
@@ -87,20 +79,49 @@ python subtask_label_gui.py --dataset /data/rby1_pick_place --no-browser   # 서
 ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>                            # 내 PC, 그 다음 http://127.0.0.1:7861/
 ```
 
-## 자주 쓰는 옵션
+## 자주 쓰는 단축키
+
+| 키 | 동작 | 키 | 동작 |
+|---|---|---|---|
+| `Space` | 재생 / 정지 | `K` | 재생 위치에서 구간 나누기 |
+| `←` `→` | 1 프레임 이동 | `S` / `E` | 선택 구간의 시작 / 끝을 재생 위치로 |
+| `Shift` + `←` `→` | 1초 이동 | `Ctrl` + `S` | 초안 저장 |
+
+전체 목록은 [매뉴얼 9장](docs/MANUAL.md#9-키보드-단축키).
+
+## 실행 옵션
 
 | 옵션 | 설명 |
 |---|---|
 | `--dataset <폴더>` | 시작할 때 불러올 데이터셋 (생략하면 화면에서 입력) |
-| `--model <폴더>` | 처음 선택할 모델 폴더 |
-| `--port <번호>` | 포트 변경 (기본 7861) |
+| `--model <폴더>` | 처음 선택할 모델 폴더 (기본 `models/Qwen3-VL-8B-Instruct`) |
+| `--port <번호>` | 포트 변경 (기본 7861, `0` 이면 빈 포트 자동 선택) |
 | `--no-browser` | 브라우저 자동 열기 끄기 |
 | `--examples <개수>` | 초안마다 예시로 보여 줄 승인 에피소드 수 (기본 2, `0` 이면 끔) |
 | `--load-4bit` | bf16 모델을 4-bit 로 올려 GPU 메모리 절약 (`bitsandbytes` 필요) |
 | `--export` | 승인된 에피소드를 모두 데이터셋에 기록하고 종료 (화면 없음) |
+| `--selftest` | 내부 검사만 실행하고 종료 |
+
+## 학습에서 라벨 읽기
+
+승인된 라벨은 LeRobot 에서 바로 읽힙니다.
+
+```python
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.language_render import active_at
+
+ds = LeRobotDataset("local/rby1_pick_place", root="/data/rby1_pick_place")
+item = ds[123]
+row = active_at(float(item["timestamp"]), persistent=item["language_persistent"], style="subtask")
+print(row["content"] if row else None)   # 예: "grasp"
+```
+
+저장 형식의 자세한 구조와 되돌리는 방법은 [매뉴얼 13장](docs/MANUAL.md#13-저장-형식)에 있습니다.
 
 ## 문서
 
-- 📘 [사용자 매뉴얼](docs/MANUAL.md): 설치, 데이터셋 준비, 화면 구성, 단축키, 저장 형식, 문제 해결
-- 🤖 [AGENTS.md](AGENTS.md): AI 에이전트용 설치·실행 지침
-- 🧩 [DESIGN.md](DESIGN.md): 설계와 구현 결정 (개발자용)
+| 문서 | 내용 |
+|---|---|
+| 📘 [사용자 매뉴얼](docs/MANUAL.md) | 작업 흐름, 설치, 화면 구성, 구간 편집, AI 초안, 저장 형식, 문제 해결, FAQ |
+| 🤖 [AGENTS.md](AGENTS.md) | AI 코딩 도구가 읽고 그대로 설치·실행하는 지침 |
+| 🧩 [DESIGN.md](DESIGN.md) | 설계와 구현 결정 (개발자용) |

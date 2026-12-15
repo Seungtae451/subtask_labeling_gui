@@ -1,4 +1,6 @@
-# Subtask label GUI — design (planning stage, nothing built yet)
+# Subtask label GUI — design
+
+Developer notes on why the tool works the way it does. For usage see [docs/MANUAL.md](docs/MANUAL.md).
 
 ## Intent
 Label subtask segments on the **head/body camera** video of RB-Y1 teleoperation data (LeRobot format), with optional
@@ -16,9 +18,11 @@ AI-drafted segments from an open-source vision model on one RTX 4090 (24 GB). Fu
 
 ## Layout
 ```
-Gui/
-  subtask_label_gui.py      # the whole app
-  models/<model-name>/      # user downloads on the GPU machine; code only reads it
+subtask_labeling_gui/
+  subtask_label_gui.py      # the whole app (server + embedded page + selftest)
+  models/<model-name>/      # user downloads on the GPU machine; code only reads it (git-ignored)
+  docs/MANUAL.md            # Korean user manual
+  AGENTS.md                 # install/run steps for AI coding agents
 ```
 
 ## Decisions (my calls unless noted)
@@ -32,7 +36,9 @@ Gui/
 - **Playback**: serve the mp4 with Range requests; the page seeks to `offset + t`, so no re-encoding for v3.
   Risk: browser cannot decode AV1 -> fall back to a cached H.264 transcode via PyAV (only if needed).
 - **Labels**: user-defined ordered template; segments `{label,start,end}` in episode seconds. Checks reuse the earlier
-  rules: missing / unknown / repeated label, 0<=start<end<=duration, no overlap, template order. Gaps allowed.
+  rules: missing / unknown / repeated label, 0<=start<end<=duration, no overlap, template order, and no gaps
+  (user rule: every moment belongs to a subtask; tolerance 0.05 s). Editing keeps neighbouring boundaries linked, so a
+  drag/S/E/delete moves the adjacent segment too and can never open a gap; this link cannot be turned off.
   Working store: `<dataset>/meta/subtask_annotations.json` atomically (temp file + replace), with an approved flag per
   episode (drafts, AI/human source, templates have no home in the official format).
 - **Official output** (user asked for the official LeRobot format): on Accept, the episode's subtasks go into the
@@ -44,12 +50,16 @@ Gui/
   rows; rows from other tools (plan/memory, episodes this tool never labelled) are kept. The older
   `subtask_index` + `meta/subtasks.parquet` form is dropped by lerobot's own writer, so it is not written.
 - **AI draft**: sample <=24 frames of the head camera with timestamps, send to the local VLM, ask for JSON
-  `{"segments":[{"step":1,"start":..,"end":..}]}`, validate, show for human review. Model loaded lazily on first click.
-- **Model pick**: Qwen2.5-VL-7B-Instruct (bf16, ~16 GB) or Qwen3-VL-8B via `transformers`. PaliGemma is not
-  recommended: single-image, weak at multi-frame temporal reasoning. Model name is one constant/CLI flag.
-
-## Left to the builder
-Exact RB-Y1 camera keys, frame count/resolution tuning for 24 GB, transformers version specifics, UI polish.
+  `{"segments":[{"step":1,"start":..,"end":..}]}`, validate, fill to full coverage, show for human review.
+  Model loaded lazily on first click. Batch mode drafts every unlabeled episode (optionally redoing untouched
+  `source: ai` drafts) and never overwrites human-saved or approved episodes.
+- **Learning from corrections** (user decision): in-context few-shot, not fine-tuning. Each draft prompt carries up to
+  `--examples` (default 2) approved episodes with the same label list, preferring the same task then similar length,
+  shown as ~10 frames plus frames 0.4 s either side of each human boundary, and per-step median durations. LoRA only
+  if few-shot proves insufficient, to be discussed first.
+- **Model pick**: default `Qwen3-VL-8B-Instruct` (bf16, ~17 GB) via `transformers`; any folder under `models/` with a
+  `config.json` is selectable (GPTQ via gptqmodel/optimum, `--load-4bit` via bitsandbytes). `enable_thinking` is passed
+  only to chat templates that use it. PaliGemma is not recommended: single-image, weak at multi-frame temporal reasoning.
 
 ## Open risks
 Unverified on real RB-Y1 data and on the 4090 machine (no access from here); AV1 playback; VLM temporal accuracy
