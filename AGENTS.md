@@ -16,7 +16,7 @@ Rules for the whole task:
 - Do not use `sudo`. Do not change shell profiles, global git config, or system Python. Install packages only into
   the virtual environment `.venv` inside the clone (or `--user` where step 3 says so).
 - Never delete or modify anything inside a LeRobot dataset folder. Starting the tool and loading a dataset only reads it.
-  Do not press **Accept**, **Sync** or run `--export` yourself: those write into the dataset.
+  Do not press **Accept**, **Sync**, **Clear labels** or run `--export` yourself: those write into the dataset.
 - Do not download a model (several GB) without **ASK**.
 - Do not disable TLS verification and do not open the server to the network (no `0.0.0.0`, no firewall changes).
 - Report exactly what you did and what you verified. If a step failed, say so with the error output.

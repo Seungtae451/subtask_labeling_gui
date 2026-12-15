@@ -46,8 +46,8 @@ subtask_labeling_gui/
   `datasets/language.py`, `annotations/steerable_pipeline/writer.py`): one row per subtask
   `{role: assistant, content: label, style: subtask, timestamp: start snapped to a frame, camera: null, tool_calls: null}`,
   the episode's full list repeated on every frame, `language_events` added empty, both declared in info.json features
-  as dtype `language`. Start-only rows mean the format itself has no gaps. Un-accepting clears the episode's subtask
-  rows; rows from other tools (plan/memory, episodes this tool never labelled) are kept. The older
+  as dtype `language`. Start-only rows mean the format itself has no gaps. Un-accepting (Save draft) or **Clear labels** (drops the
+  episode from the JSON too) clears the episode's subtask rows; rows from other tools (plan/memory, episodes this tool never labelled) are kept. The older
   `subtask_index` + `meta/subtasks.parquet` form is dropped by lerobot's own writer, so it is not written.
 - **AI draft**: sample <=24 frames of the head camera with timestamps, send to the local VLM, ask for JSON
   `{"segments":[{"step":1,"start":..,"end":..}]}`, validate, fill to full coverage, show for human review.
