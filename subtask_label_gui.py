@@ -413,6 +413,18 @@ class Dataset:
             self.written = self.write_official([ep])
         return []
 
+    def clear(self, ep):
+        """Forget this tool's labels for `ep`: if it was accepted, take its subtask rows back out of data/*.parquet first,
+        then drop it from the working JSON so it is unlabeled again. Rows other tools wrote (plan/memory, ...) stay."""
+        self.written = []
+        a = self.ann["episodes"].get(str(ep))
+        if not a:
+            return
+        if a.get("approved"):
+            self.written = self.write_official([ep], {ep: []})
+        del self.ann["episodes"][str(ep)]
+        write_json_atomic(self.ann_path, self.ann)
+
     def export_all(self):
         """Bring data/*.parquet in line with the JSON: approved episodes written, drafts cleared, others untouched."""
         return self.write_official(sorted(self.episodes))
@@ -733,6 +745,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/save":
                     issues = ds.save(ep, req["template"], req["segments"], bool(req["approve"]))
                     return self.reply({"issues": issues, "status": ds.status(ep), "written": ds.written}, 422 if issues else 200)
+                if path == "/api/clear":
+                    ds.clear(ep)
+                    return self.reply({"status": ds.status(ep), "written": ds.written})
                 if path == "/api/draft":
                     labels = ds.ann["templates"].get(req["template"])
                     if not labels:
@@ -949,6 +964,7 @@ textarea{resize:vertical;min-height:70px}
 #issues ul{margin:0;padding-left:18px}
 .actions{padding:12px 14px;display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;border-top:1px solid var(--line);position:sticky;bottom:0;background:var(--panel)}
 .actions .wide{grid-column:1/-1}
+button.danger{color:var(--bad)}
 .spin{display:inline-block;width:12px;height:12px;border:2px solid #fff4;border-top-color:#fff;border-radius:50%;animation:s .8s linear infinite;vertical-align:-2px;margin-right:6px}
 @keyframes s{to{transform:rotate(1turn)}}
 #dirty{color:var(--warn);font-size:12px;text-transform:none;letter-spacing:0}
@@ -1010,6 +1026,7 @@ textarea{resize:vertical;min-height:70px}
    <button id="draft" class="wide">✨ Generate AI draft</button>
    <button id="check">Check labels</button><button id="save">Save draft</button>
    <button id="accept" class="primary wide">Accept episode</button>
+   <button id="clear" class="wide danger" title="Remove every subtask label of this episode (also from the LeRobot dataset if it was accepted)">Clear labels</button>
   </div>
  </section>
 </main></div>
@@ -1223,6 +1240,14 @@ async function save(approve){
     toast((approve?'Episode accepted':'Draft saved')+(r.written&&r.written.length?' · LeRobot dataset updated ('+r.written.join(', ')+')':''),'good');
     if(approve){const next=S.ds.episodes.find(x=>x.i>S.ep&&x.status!=='approved');if(next&&confirm('Open next episode needing review ('+next.i+')?'))openEpisode(next.i,true)}}
   catch(e){if(e.data&&e.data.issues)showIssues(e.data.issues);toast(e.data&&e.data.issues?'Fix the listed problems to accept.':e.message,'err')}}
+$('clear').onclick=async()=>{if(!ready())return;
+  const e=S.ds.episodes.find(x=>x.i===S.ep);
+  if(!S.segs.length&&e.status==='none'){toast('This episode has no labels.','err');return}
+  if(!confirm('Clear all subtask labels of episode '+S.ep+'?'+(e.status==='approved'?'\nIts subtasks are also removed from the LeRobot dataset.':'')+'\nThis cannot be undone.'))return;
+  try{const r=await api('/api/clear',{ep:S.ep});e.status=r.status;e.n=0;S.segs=[];S.sel=-1;setDirty(false);
+    renderEpisodes();renderSegs();renderTimeline();showIssues(null);
+    toast('Labels cleared'+(r.written.length?' · LeRobot dataset updated ('+r.written.join(', ')+')':''),'good')}
+  catch(x){toast(x.message,'err')}};
 $('modelsel').onchange=async e=>{try{const r=await api('/api/model',{name:e.target.value});
   const m=$('modelpill');m.className='pill '+(r.ready?'ok':'warn');m.lastChild.textContent=r.ready?' ready':' folder missing';
   toast('Model: '+r.name+' (loads on the first AI draft)','good')}catch(x){toast(x.message,'err')}};

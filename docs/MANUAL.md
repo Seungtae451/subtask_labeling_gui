@@ -291,7 +291,7 @@ ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>
 - **Label template** : 템플릿 선택과 편집 ([7장](#7-라벨-템플릿-만들기))
 - **Subtasks** : 구간 목록. 각 줄에서 라벨, 시작/끝 시간, ⇤ ⇥ ✕ 버튼을 씁니다. 저장 안 된 변경이 있으면 `● unsaved` 가 보입니다.
 - 검사 결과 상자: 문제 목록(빨강) 또는 `✓ All checks pass.`(초록)
-- 하단 버튼: **✨ Generate AI draft**, **Check labels**, **Save draft**, **Accept episode**
+- 하단 버튼: **✨ Generate AI draft**, **Check labels**, **Save draft**, **Accept episode**, **Clear labels** (빨간 글씨)
 
 ---
 
@@ -407,13 +407,31 @@ ssh -N -L 7861:127.0.0.1:7861 <사용자>@<GPU서버>
 | **Check labels** | 실행 | 저장 안 함 | 변화 없음 |
 | **Save draft** (`Ctrl+S`) | 하지 않음 | 문제가 있어도 저장 | draft (주황) |
 | **Accept episode** | 실행 | 문제가 없을 때만 저장 + **LeRobot 데이터셋에 기록** | approved (초록) |
+| **Clear labels** | 하지 않음 | 이 에피소드의 라벨을 모두 지움 (승인된 경우 데이터셋에서도 지움) | none (회색) |
 
 - 작업 중간에 자리를 비울 때는 **Save draft** 로 저장하세요.
 - Accept 하면 알림에 `Episode accepted · LeRobot dataset updated (data/chunk-000/file-000.parquet)` 처럼 고친 파일이 표시되고, 다음 미승인 에피소드를 열지 묻습니다.
 - 승인된 에피소드를 다시 고쳐서 **Save draft** 하면 상태가 draft 로 돌아가고, 데이터셋(parquet)에서도 그 에피소드의 서브태스크가 지워집니다. 다시 Accept 해야 합니다.
 - 저장 안 된 변경이 있을 때 다른 에피소드를 열거나 창을 닫으면 확인 창이 뜹니다.
 
-### 10.2 검사 항목과 오류 메시지
+### 10.2 라벨 지우기 (Clear labels)
+
+에피소드의 라벨을 처음부터 다시 하고 싶거나, 라벨링 자체를 취소하고 싶을 때 씁니다.
+
+1. 에피소드를 열고 오른쪽 아래 **Clear labels** 를 누릅니다.
+2. 확인 창에서 확인을 누릅니다. 승인된 에피소드라면 `Its subtasks are also removed from the LeRobot dataset.` 이 함께 표시됩니다.
+3. 구간이 모두 사라지고 에피소드가 회색(none)으로 돌아갑니다. 승인된 에피소드였다면 알림에 `Labels cleared · LeRobot dataset updated (…)` 처럼 고친 파일이 표시됩니다.
+
+지워지는 것과 남는 것:
+
+- 작업 파일(`meta/subtask_annotations.json`)에서 이 에피소드의 초안·승인 기록이 지워집니다. 템플릿과 다른 에피소드는 그대로입니다.
+- 승인된 에피소드였다면 `data/*.parquet` 에서 이 에피소드의 서브태스크 행이 지워집니다. 다른 도구가 쓴 행(`plan`, `memory` 등)과 다른 에피소드는 그대로입니다.
+- **되돌릴 수 없습니다.** 다시 라벨링하거나 AI 초안을 새로 만들어야 합니다. 지운 에피소드는 라벨 없는 상태가 되므로 **Draft all unlabeled** 의 대상이 됩니다.
+- **Save draft** 로 승인을 푸는 것과의 차이: Save draft 는 구간을 초안으로 남겨 두지만, Clear labels 는 구간까지 지웁니다.
+
+데이터셋 전체를 도구를 쓰기 전 원본으로 되돌리려면 [13.5](#135-데이터셋을-원본으로-되돌리기) 를 보세요.
+
+### 10.3 검사 항목과 오류 메시지
 
 | 화면 메시지 | 의미 | 해결 |
 |---|---|---|
@@ -627,6 +645,22 @@ approved = {int(k): v["segments"] for k, v in ann["episodes"].items() if v["appr
 - 나눠서 작업하려면 데이터셋 사본을 따로 쓰거나, 시간대를 나누어 한 명씩 작업하세요.
 - 작업 전후로 작업 파일과 `data/` 를 백업해 두는 것을 권장합니다.
 
+### 13.5 데이터셋을 원본으로 되돌리기
+
+에피소드 몇 개만 취소할 때는 화면의 **Clear labels** ([10.2](#102-라벨-지우기-clear-labels)) 로 충분합니다. 데이터셋 전체를 이 도구를 쓰기 전 상태로 완전히 되돌리려면 백업 폴더를 씁니다.
+도구는 `data/*.parquet` 와 `meta/info.json` 을 처음 고치기 직전에 원본을 `.subtask_label_backup/` 에 한 번만 복사하므로, 이 폴더의 파일이 곧 원본입니다.
+
+```bash
+pkill -f subtask_label_gui.py                 # 도구 먼저 종료
+cd /data/rby1_pick_place                      # 내 데이터셋 경로
+find .subtask_label_backup -type f            # 백업된 파일 목록 확인
+cp -a .subtask_label_backup/. .               # 원본을 제자리에 덮어쓰기
+mv meta/subtask_annotations.json ~/subtask_annotations.bak.json   # 초안·템플릿 작업 파일 치우기
+mv .subtask_label_backup ~/subtask_label_backup.old               # 확인이 끝나면 삭제해도 됨
+```
+
+이렇게 하면 `language_persistent`/`language_events` 컬럼과 `info.json` 의 해당 항목까지 사라집니다. 라벨링을 시작한 뒤 다른 도구(예: `lerobot-annotate`)로 같은 파일을 고쳤다면 그 변경도 함께 되돌아가니 주의하세요.
+
 ---
 
 ## 14. 문제 해결
@@ -700,7 +734,7 @@ python subtask_label_gui.py --dataset /data/rby1_pick_place --port 0   # 또는 
 
 | 메시지 | 원인과 해결 |
 |---|---|
-| `Fix the listed problems to accept.` | 검사 실패. [10.2](#102-검사-항목과-오류-메시지) 표대로 고친 뒤 다시 Accept |
+| `Fix the listed problems to accept.` | 검사 실패. [10.3](#103-검사-항목과-오류-메시지) 표대로 고친 뒤 다시 Accept |
 | `Give the template a name and distinct, non-empty labels.` | 템플릿 이름 누락, 빈 줄만 있음, 또는 중복 라벨 |
 | `PermissionError …` | 데이터셋 `meta/` 또는 `data/` 폴더에 쓰기 권한이 없음. 권한을 주거나 쓰기 가능한 사본을 사용 |
 | `Data file for episode N not found` | `info.json` 의 `data_path` 와 실제 `data/` 위치가 다름. `data/` 가 모두 복사되었는지 확인 |
@@ -731,7 +765,10 @@ LeRobot 의 `LeRobotDataset` 으로 열고 `language_persistent` 에서 `style="
 아니요. 모든 순간이 어떤 서브태스크에 속해야 한다는 것이 팀 규칙이며, 검사에서도 빈틈은 오류입니다.
 
 **Q. 실수로 Accept 했어요.**
-에피소드를 열어 고친 뒤 **Save draft** 하면 다시 초안(주황)이 되고, 데이터셋에서도 그 에피소드의 서브태스크가 지워집니다. 고칠 것이 없다면 그대로 두어도 됩니다.
+에피소드를 열어 고친 뒤 **Save draft** 하면 다시 초안(주황)이 되고, 데이터셋에서도 그 에피소드의 서브태스크가 지워집니다. 라벨 자체를 없애려면 **Clear labels** 를 누르세요 ([10.2](#102-라벨-지우기-clear-labels)).
+
+**Q. 라벨링을 전부 취소하고 원본으로 돌리고 싶어요.**
+백업 폴더 `.subtask_label_backup/` 을 제자리에 복사하면 됩니다 ([13.5](#135-데이터셋을-원본으로-되돌리기)).
 
 **Q. 한 템플릿 라벨을 같은 에피소드에서 두 번 쓰고 싶어요. (예: grasp → place → grasp → place)**
 현재는 라벨마다 한 번만 허용합니다. `grasp_1`, `place_1`, `grasp_2`, `place_2` 처럼 템플릿에 따로 적어 주세요.
